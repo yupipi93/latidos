@@ -168,18 +168,43 @@
       b.setAttribute("aria-pressed", String(!S.custom && b.dataset.range === S.range));
     });
     var c = $("custom-range");
+    // Whole days read as days ("Tue 24 Nov", "24 - 27 Nov"), a dragged stretch with times.
+    var days = S.custom ? F.dayLabel(S.custom.from, S.custom.to) : null;
     if (S.custom) {
       c.hidden = false;
       c.setAttribute("aria-pressed", "true");
-      c.textContent = F.date(S.custom.from, { year: false }) + " – " + F.date(S.custom.to - 1, { year: false });
+      c.textContent = days || F.date(S.custom.from, { year: false }) + " – " + F.date(S.custom.to - 1, { year: false });
       c.title = say("range.custom.clear");
     } else c.hidden = true;
-    $("hero-range").textContent = S.custom ? say("range.custom", { from: F.date(S.custom.from, { time: true }), to: F.date(S.custom.to, { time: true }) })
+    // L-302: step to the stretch before or after; never into the future.
+    $("step-back").hidden = $("step-fwd").hidden = !S.custom;
+    $("step-fwd").disabled = !!S.custom && !F.stepPast(S.custom.from, S.custom.to, 1, Date.now());
+    $("hero-range").textContent = S.custom ? (days ? days.charAt(0).toUpperCase() + days.slice(1)
+      : say("range.custom", { from: F.date(S.custom.from, { time: true }), to: F.date(S.custom.to, { time: true }) }))
       : say("range." + S.range);
+  }
+  // A stretch of whole days: today alone is the standard "Today" (live, kept warm).
+  function setDays(span) {
+    var t = F.dayStart(Date.now());
+    if (span.from === t && span.to === F.addDays(t, 1)) return setRange("hoy");
+    setRange("custom", span);
+  }
+  // L-302: the same stretch one length back or forward ([ and ]); from a standard range,
+  // back gives as many whole days just before today (Today and 24 h give yesterday).
+  function stepBy(dir) {
+    var next = null, now = Date.now();
+    // Never into days not yet lived, never shorter (audits of 133 and 134): F.stepPast.
+    if (S.custom) next = F.stepPast(S.custom.from, S.custom.to, dir, now);
+    else if (dir < 0) next = F.presetBack(S.range, now);
+    if (!next) return;
+    if (F.isMidnight(next.from) && F.isMidnight(next.to)) setDays(next); else setRange("custom", next);
   }
   document.querySelector(".ranges").addEventListener("click", function (e) {
     var b = e.target.closest("button");
     if (!b) return;
+    if (b.id === "cal-open") return cal.toggle();
+    if (b.id === "step-back") return stepBy(-1);
+    if (b.id === "step-fwd") return stepBy(1);
     if (b.id === "custom-range") return setRange("todo");
     setRange(b.dataset.range);
   });
@@ -382,6 +407,9 @@
   }
   function ok() { S.lastOk = Date.now(); S.failing = false; paintStatus(); }
   function fail() { S.failing = true; paintStatus(); }
+  // Timed repaints write only what changed (L-288).
+  function setText(el, v) { if (el.textContent !== v) el.textContent = v; }
+  function setClass(el, v) { if (el.className !== v) el.className = v; }
   function paintStatus() {
     var el = $("status"), heart = document.querySelector(".heart");
     var ing = S.data && S.data.ingest;
@@ -398,12 +426,12 @@
       return;
     }
     if (document.body.classList.contains("switching") || document.body.classList.contains("refreshing")) {
-      el.textContent = say("status.updating");
+      setText(el, say("status.updating"));
       return;
     }
     var live = S.data && S.data.live && S.data.live.calls_15m;
-    el.textContent = say(live ? "status.live" : "status.idle");
-    heart.className = live ? "heart" : "heart slow";
+    setText(el, say(live ? "status.live" : "status.idle"));
+    setClass(heart, live ? "heart" : "heart slow");
   }
 
   // Live: small poll for new calls; a new data version reloads the summary (debounced).
@@ -438,6 +466,7 @@
       });
       eco.live(F.byProject(hero.pending()));
       if (S.queue.length > 300) S.queue.splice(0, S.queue.length - 300);
+      if (S.queue.length) kickPlayer();
       // New data: reload, but at most every 20 s (the server may answer from a short cache).
       if (d.version > S.version && !reloadTimer) {
         var wait = Math.max(evs.length ? 2600 : 400, 20000 - (Date.now() - S.loadedAt));
@@ -459,15 +488,22 @@
   }
   // Player: one queued call at a time, spaced so the batch ends about when the next poll
   // brings the next one (the poll runs every ~4 s).
-  var nextPlay = 0;
-  setInterval(function () {
+  // It runs only while calls wait (L-288: no 50 ms timer ticking at rest).
+  var nextPlay = 0, playTimer = null;
+  function kickPlayer() {
+    if (!playTimer) playTimer = setTimeout(playOne, Math.max(0, nextPlay - Date.now()));
+  }
+  function playOne() {
+    playTimer = null;
     var now = Date.now();
-    if (!S.queue.length || now < nextPlay) return;
+    if (!S.queue.length) return;
+    if (now < nextPlay) { kickPlayer(); return; }
     var item = S.queue.shift();
     if (item.epoch === S.epoch && includesNow() && shownEv(item.ev)) onLive(item.ev);
     var left = Math.max(400, (S.lastPoll || now) + 4600 - now);
     nextPlay = now + F.pace(S.queue.length, left, 90, 1400);
-  }, 50);
+    if (S.queue.length) kickPlayer();
+  }
 
   // -------------------------------------------------------------------------------------
   // Hero: rolling digits
@@ -481,13 +517,14 @@
     var shown = { tokens: 0, usd: 0 }, extras = [], seqAt = 0;
     var disp = null, cols = [], digits = 0, lastMoney = "", fast = false;
     var spin = null;  // slot effect after a range change: extra turns per wheel, easing out
-    var lastBlur = [], spunEpoch = -1;
+    var lastBlur = [], lastPos = [], lastAria = "", moving = false, spunEpoch = -1;
     // wheels[i]: the drum i places from the right ({ pos }); pos only grows.
     var wheels = [];
     function build(n) {
       el.textContent = "";
       cols = [];
       lastBlur = [];
+      lastPos = [];
       var old = wheels; wheels = [];
       digits = n;
       for (var i = n - 1; i >= 0; i--) {
@@ -512,6 +549,7 @@
       var sp = spin ? now - spin.t0 : Infinity;
       if (sp > 1600) spin = null;
       var p = 1;
+      moving = !!spin;
       for (var i = 0; i < n; i++) {
         var tgt = i === 0 ? v % 10 : Math.floor(v / p) % 10;
         var tau = Math.min(1400, 70 * Math.pow(1.55, i));
@@ -526,13 +564,17 @@
         var shown = (((w.pos - left) % 10) + 10) % 10;
         // A soft motion blur while a wheel turns quickly.
         var speed = w.speed + spinSpeed;
+        if (speed > 0.0005) moving = true;
         var blur = speed > 0.3 ? Math.min(1.1, (speed - 0.3) * 0.9) : 0;
         blur = Math.round(blur * 10) / 10;
         if (blur !== lastBlur[i]) { cols[i].style.filter = blur ? "blur(" + blur.toFixed(1) + "px)" : ""; lastBlur[i] = blur; }
-        cols[i].style.transform = "translateY(" + (-(10 - shown)).toFixed(3) + "em)";
+        // Styles are written only when they change: at rest the counter costs nothing.
+        var pos = (-(10 - shown)).toFixed(3);
+        if (pos !== lastPos[i]) { cols[i].style.transform = "translateY(" + pos + "em)"; lastPos[i] = pos; }
         p *= 10;
       }
-      el.setAttribute("aria-label", say("hero.tokens.aria", { n: F.num(Math.round(v), 0) }));
+      var aria = say("hero.tokens.aria", { n: F.num(Math.round(v), 0) });
+      if (aria !== lastAria) { el.setAttribute("aria-label", aria); lastAria = aria; }
     }
     function target() {
       var t = shown.tokens, u = shown.usd;
@@ -565,6 +607,8 @@
         }
         render(disp.tokens, now, dt);
         paintMoney(disp.usd);
+        // Still rolling (or spinning): the governor keeps every display frame.
+        return moving || disp.tokens !== tg.tokens || disp.usd !== tg.usd;
       },
       set: function (tokens, usd, at, keep) {
         shown.tokens = tokens; shown.usd = usd; seqAt = at || 0;
@@ -577,13 +621,14 @@
           fast = true;
           if (disp) spin = { t0: performance.now() };
         }
+        wake();
       },
       clear: function () { extras = []; },
-      bump: function (ev) { extras = F.addExtra(extras, ev); },
+      bump: function (ev) { extras = F.addExtra(extras, ev); wake(); },
       pending: function () { return F.pendingExtras(extras, seqAt); },
       paint: function () { lastMoney = ""; },
       // A language switch: the drums are rebuilt with the new thousands separator.
-      relabel: function () { digits = 0; lastMoney = ""; }
+      relabel: function () { digits = 0; lastMoney = ""; lastAria = ""; wake(); }
     };
   })();
 
@@ -785,6 +830,7 @@
     // compare honestly. Cursor cells with no recorded cost (older local history only) are
     // sized by turns on a small scale of their own.
     function rescale() {
+      wake();  // new sizes to grow into
       var sum = 0, turns = 0;
       order.forEach(function (b) {
         if (b.dead) return;
@@ -841,6 +887,7 @@
 
     // --- labels: DOM, placed each frame, collisions resolved every few frames ----------
     function syncLabels() {
+      wake();
       order.forEach(function (b) {
         if (!b.el) {
           b.el = document.createElement("div");
@@ -934,12 +981,16 @@
         if (!b.el) return;
         if (b.dead && b.r < 1) { b.el.remove(); b.el = null; return; }
         var vis = b.show && !b.dead && b.r > 3;
-        b.el.style.opacity = vis ? "1" : "0";
-        b.el.classList.toggle("hot", b === hover);
+        // Written only when they change (L-288): a label that did not move costs nothing.
+        var op = vis ? "1" : "0";
+        if (b.elOp !== op) { b.el.style.opacity = op; b.elOp = op; }
+        var hot = b === hover;
+        if (b.elHot !== hot) { b.el.classList.toggle("hot", hot); b.elHot = hot; }
         if (vis && b.offX != null) {
           // Follow the cell every frame; collisions are re-solved every few frames.
           var x = Math.max(4, Math.min(W - (b.lw || 0) - 4, sx(b.x) + b.offX)), y = sy(b.y) + b.offY;
-          b.el.style.transform = "translate3d(" + Math.round(ox + x) + "px," + Math.round(oy + y) + "px,0)";
+          var tr = "translate3d(" + Math.round(ox + x) + "px," + Math.round(oy + y) + "px,0)";
+          if (b.elTr !== tr) { b.el.style.transform = tr; b.elTr = tr; }
         }
       });
     }
@@ -1088,6 +1139,23 @@
         return false;
       });
       S.activity *= Math.pow(0.995, f);
+    }
+
+    // Fast motion that needs every display frame: sparks and rings in flight, a hit's
+    // shudder and flash, a held or thrown cell, a pan or pinch, cells growing, shrinking or
+    // fading in. The gentle wander, wobble, dust and moons read the same at the calm rate.
+    function busy(t) {
+      if (sparks.length || rings.length || drag || pan || pinch) return true;
+      for (var i = 0; i < order.length; i++) {
+        var b = order[i];
+        if ((b.flash || 0) > 0.02 || (b.hitT && t - b.hitT < 900) || b.pulse > 0.4) return true;
+        if (Math.abs(b.target - b.r) > 0.4 || Math.abs((b.dead ? 0 : 1) - b.alpha) > 0.02) return true;
+        // A throw or a kick, by how far the cell really moved (a cell held against an edge
+        // keeps a velocity but does not move): over 80 px a second. The wander and a jostle
+        // between neighbours stay well under it; a hit is covered by hitT above.
+        if (b.moved > 0.08) return true;
+      }
+      return false;
     }
 
     // --- drawing ------------------------------------------------------------------------
@@ -1390,6 +1458,7 @@
     }
 
     function spark(ev) {
+      wake();
       var name = ev.project;
       if (ev.cursor) { if (!blobs[name] || blobs[name].dead) return; }
       else if (!blobs[name] || blobs[name].dead) ensure(ev);
@@ -1554,11 +1623,22 @@
     return {
       sync: sync, syncCursor: syncCursor, syncAgents: syncAgents, resize: resize, spark: spark, live: live,
       zoomBy: function (f) { zoomAt(cam.z * f, W / 2, H / 2); },
+      // Returns true while something moves fast enough to need every display frame.
       tick: function (dt, t) {
-        if (!ctx) return;
-        step(dt, t); draw(t);
+        if (!ctx) return false;
+        // A slow frame (calm or unfocused rate) is simulated in slices of a 60 Hz frame, so
+        // the cells drift and settle at the same speed, and as stably, at any frame rate.
+        var parts = F.slices(dt, 17), tt = t - dt, k;
+        for (k = 0; k < order.length; k++) { order[k].px = order[k].x; order[k].py = order[k].y; }
+        for (k = 0; k < parts.length; k++) { tt += parts[k]; step(parts[k], tt); }
+        for (k = 0; k < order.length; k++) {
+          var o = order[k];
+          o.moved = o.px == null ? 0 : Math.hypot(o.x - o.px, o.y - o.py) * cam.z / Math.max(dt, 1);  // screen px per ms
+        }
+        draw(t);
         frame++;
         placeLabels(frame % 8 === 0);
+        return busy(t);
       },
       recolor: function () { syncLabels(); },
       relabel: function () { syncLabels(); placeLabels(true); }
@@ -1576,7 +1656,7 @@
     var beats = [], nextBeat = 0, pending = 0, flare = 0;
     var WINDOW_MS = 9000, GAP_MS = 520, COMPLEX_PX = 16;
     function resize() { var f = fit(canvas); ctx = f.ctx; W = f.w; H = f.h; }
-    function beat(tokens) { pending += tokens || 0; if (tokens) nextBeat = Math.min(nextBeat, Date.now() + 60); }
+    function beat(tokens) { pending += tokens || 0; if (tokens) nextBeat = Math.min(nextBeat, Date.now() + 60); wake(); }
     function tick(now) {
       if (now < nextBeat) return;
       var last = beats.length ? beats[beats.length - 1].t : 0;
@@ -1589,8 +1669,9 @@
       nextBeat = now + 1000;
       while (beats.length && now - beats[0].t > WINDOW_MS + 1000) beats.shift();
     }
+    // Returns true while a live call's tall beat flares (every display frame until it fades).
     function draw() {
-      if (!ctx) return;
+      if (!ctx) return false;
       var T = S.theme, now = Date.now();
       tick(now);  // the heartbeat is the panel's sign of life: it beats even with reduced motion
       ctx.clearRect(0, 0, W, H);
@@ -1627,6 +1708,7 @@
       ctx.beginPath(); ctx.arc(head, base, 6 + glow * 9, 0, 6.283); ctx.fill();
       ctx.fillStyle = T.pulse;
       ctx.beginPath(); ctx.arc(head, base, 2.6 + glow * 2.4, 0, 6.283); ctx.fill();
+      return pending > 0 || flare > 0.05 || !!(last && last.big && now - last.t < 1200);
     }
     return { resize: resize, draw: draw, beat: beat };
   })();
@@ -1681,11 +1763,14 @@
     }
     // Power 0.6: the river keeps its texture next to a record day (exact values in the tip).
     function val(bn) { return Math.pow(bn.usd / max, 0.6) * (H - AXIS) * 0.40; }
-    function draw(t) {
+    function draw(t, dt) {
       if (!ctx) return;
       var Tm = S.theme;
       ctx.clearRect(0, 0, W, H);
       var y0 = mid(), stepPx = 2;
+      // The flow moves by time, not by frame (L-288): the speed the owner sees on his 60 Hz
+      // main screen, at any frame rate (L-289: 8.33 ms made it twice as fast there).
+      var flowK = Math.min(dt || 16.67, 250) / 16.67;
       // Ribbon
       var breathe = REDUCED ? 0 : 1;
       ctx.beginPath();
@@ -1711,7 +1796,7 @@
       ctx.globalCompositeOperation = Tm.blend;
       ctx.fillStyle = Tm.dark ? "rgba(255,255,255,.55)" : "rgba(255,255,255,.75)";
       particles.forEach(function (p) {
-        p.u += p.v * 0.00045 * (1 + S.activity);
+        p.u += p.v * 0.00045 * (1 + S.activity) * flowK;
         if (p.u > 1) { p.u -= 1; p.lane = Math.random() * 2 - 1; }
         var px = p.u * W, th = thick(px);
         if (th < 2) return;
@@ -1869,6 +1954,285 @@
     canvas.addEventListener("pointercancel", function () { drag = null; brush.hidden = true; });
     canvas.addEventListener("pointerleave", function () { hoverX = null; tip.hidden = true; });
     return { resize: resize, set: set, draw: draw, place: placeMoments };
+  })();
+
+  // -------------------------------------------------------------------------------------
+  // Heat calendar (L-302): every day of the history tinted by what it cost, in the river's
+  // colours (cool for a quiet day, hot for a heavy one). Tap a day to see it; drag (on a
+  // phone: hold, then drag) or shift-tap for a stretch; a week's bar or a month's title
+  // takes it whole. The header adds up what is under the pointer before you commit.
+  // -------------------------------------------------------------------------------------
+  var cal = (function () {
+    var panel = $("cal"), months = $("cal-months"), sel = $("cal-sel"), btn = $("cal-open");
+    var by = null, dataKey = null, fetching = null, drag = null, hold = null, closeT = null;
+    function open() { return !panel.hidden; }
+    function key() {
+      return (S.version >= 0 ? S.version : "") + (S.cursor ? "+c" : "") + hiddenKey() + "|" + Object.keys(S.agentsOff).sort().join(".");
+    }
+    function today() { return F.dayStart(Date.now()); }
+    // The river's three colours as a heat scale: blue, violet, red, each step through
+    // its neighbour (a straight blue-to-red mix goes grey in the middle).
+    function hex(c) { var m = /^#([0-9a-f]{6})$/i.exec(c || ""); var n = m ? parseInt(m[1], 16) : 0x888888; return [n >> 16 & 255, n >> 8 & 255, n & 255]; }
+    function heat(h) {
+      var T = S.theme, a = h < 0.5 ? hex(T.ra) : hex(T.rb), b = h < 0.5 ? hex(T.rb) : hex(T.rc), k = h < 0.5 ? h * 2 : h * 2 - 1;
+      var c = a.map(function (v, i) { return Math.round(v + (b[i] - v) * k); });
+      return "rgba(" + c.join(",") + "," + (0.28 + 0.72 * h).toFixed(3) + ")";
+    }
+    function tomorrow() { return F.addDays(today(), 1); }
+    // Full month names in the page's language, from the browser ("Noviembre", "November").
+    function monthName() {
+      var f = null;
+      try { f = new Intl.DateTimeFormat(I.getLang(), { month: "long" }); } catch (e) { f = null; }
+      return function (d) {
+        var s = f ? f.format(d) : F.month(d.getTime());
+        return s.charAt(0).toUpperCase() + s.slice(1);
+      };
+    }
+    function clamp(span) { return { from: span.from, to: Math.min(span.to, tomorrow()) }; }
+    // Day totals of the whole history: the "All" answer on screen when it is the current
+    // one, else asked once per data version (the server keeps it warm).
+    function fromSummary(d) {
+      var lists = [d.days];
+      if (S.cursor && d.cursor) lists.push(d.cursor.days);
+      shownAgents(d).forEach(function (a) { lists.push(a.days); });
+      return F.sumDays(lists);
+    }
+    function ensure() {
+      var k = key();
+      if (by && dataKey === k) return Promise.resolve();
+      if (!S.custom && S.range === "todo" && S.data && S.dataKey === rangeKey() && !S.dataFromSnap) {
+        by = fromSummary(S.data); dataKey = k; return Promise.resolve();
+      }
+      if (fetching && fetching.k === k) return fetching.p;
+      var p = getJSON("/api/summary?range=todo" + (S.cursor ? "&cursor=1" : "") + hideParam()).then(function (d) {
+        if (key() !== k) return;
+        by = fromSummary(d); dataKey = k;
+      }).catch(function () {}).then(function () { if (fetching && fetching.k === k) fetching = null; });
+      fetching = { k: k, p: p };
+      return p;
+    }
+    function total(span) { return by ? F.spanTotal(by, span.from, span.to) : null; }
+    function selText(span) {
+      var label = F.dayLabel(span.from, span.to) || "";
+      label = label.charAt(0).toUpperCase() + label.slice(1);
+      var t = total(span);
+      if (!t) return label;
+      return t.usd > 0 || t.tokens > 0
+        ? say("cal.sel", { label: label, money: money(t.usd), tokens: F.tokens(t.tokens) })
+        : say("cal.sel.none", { label: label });
+    }
+    // The days the page shows now, as whole days (a dragged stretch covers its days).
+    function current() {
+      if (S.range === "todo" && !S.custom) return null;
+      var b = bounds();
+      return { from: F.dayStart(b.from), to: Math.min(F.addDays(F.dayStart(b.to - 1), 1), tomorrow()) };
+    }
+    function paintSel(span) {
+      var s = span || current();
+      sel.textContent = s ? selText(s) : say("range.todo");
+    }
+    function mark(cls, span) {
+      months.querySelectorAll(".cal-day." + cls).forEach(function (n) { n.classList.remove(cls); });
+      if (!span) return;
+      months.querySelectorAll(".cal-day[data-t]").forEach(function (n) {
+        var t = +n.dataset.t;
+        if (t >= span.from && t < span.to) n.classList.add(cls);
+      });
+    }
+    function render() {
+      var t0 = today(), tEnd = tomorrow(), days = by ? Object.keys(by).map(Number) : [];
+      var vals = days.map(function (t) { return by[t].usd; }).filter(function (v) { return v > 0; }).sort(function (a, b) { return a - b; });
+      // The 95th percentile is the top of the scale: one record day does not wash out the rest.
+      var top = vals.length ? vals[Math.min(vals.length - 1, Math.floor(vals.length * 0.95))] : 1;
+      var first = new Date(Math.min(days.length ? Math.min.apply(null, days) : t0, F.addDays(t0, -62)));
+      first.setDate(1); first.setHours(0, 0, 0, 0);
+      var DOW = I.list("cal.dow"), mname = monthName();
+      var frag = document.createDocumentFragment();
+      for (var m = first.getTime(); m <= t0; ) {
+        var md = new Date(m), next = new Date(F.dayStart(new Date(m).setMonth(md.getMonth() + 1)));
+        var mt = total({ from: m, to: next.getTime() });
+        var sec = document.createElement("section"); sec.className = "cal-month";
+        var title = document.createElement("button");
+        title.type = "button"; title.className = "cal-mtitle"; title.dataset.from = m; title.dataset.to = next.getTime();
+        title.textContent = mname(md) + " " + md.getFullYear();
+        if (mt && mt.usd > 0) { var ms = document.createElement("span"); ms.textContent = F.moneyRound(cur(mt.usd), S.currency); title.appendChild(ms); }
+        sec.appendChild(title);
+        var grid = document.createElement("div"); grid.className = "cal-grid";
+        grid.appendChild(document.createElement("span"));
+        DOW.forEach(function (x) { var h = document.createElement("span"); h.className = "cal-dow"; h.textContent = x; grid.appendChild(h); });
+        var mon = F.addDays(m, -((md.getDay() + 6) % 7));
+        for (var w = mon; w < next.getTime(); w = F.addDays(w, 7)) {
+          var wk = document.createElement("button");
+          wk.type = "button"; wk.className = "cal-wk"; wk.dataset.from = w; wk.dataset.to = F.addDays(w, 7);
+          wk.title = say("cal.week", { date: F.date(w) }); wk.setAttribute("aria-label", wk.title);
+          if (w >= tEnd) wk.disabled = true;
+          grid.appendChild(wk);
+          for (var i = 0; i < 7; i++) {
+            var t = F.addDays(w, i), dt = new Date(t);
+            if (dt.getMonth() !== md.getMonth()) { var pad = document.createElement("span"); pad.className = "cal-day pad"; grid.appendChild(pad); continue; }
+            var c = document.createElement("button");
+            c.type = "button"; c.className = "cal-day"; c.dataset.t = t; c.textContent = dt.getDate();
+            var x = by && by[t], h = x && x.usd > 0 ? Math.min(1, Math.sqrt(x.usd / (top || 1))) : 0;
+            if (t >= tEnd) { c.classList.add("future"); c.disabled = true; }
+            else if (!x || !(x.usd > 0 || x.tokens > 0)) c.classList.add("zero");
+            else { c.style.background = heat(h); if (h > 0.45) c.classList.add("hot"); }
+            if (t === t0) c.classList.add("today");
+            c.title = t < tEnd ? selText({ from: t, to: F.addDays(t, 1) }) : F.date(t, { weekday: true });
+            c.setAttribute("aria-label", c.title);
+            grid.appendChild(c);
+          }
+        }
+        sec.appendChild(grid);
+        frag.appendChild(sec);
+        m = next.getTime();
+      }
+      months.textContent = "";
+      months.appendChild(frag);
+      months.classList.toggle("loading", !by);
+      months.classList.toggle("has-sel", !!current());
+      mark("in", current());
+      paintSel();
+    }
+    // Re-render keeping the scroll and the focused day (rebuilding drops focus to <body>,
+    // where the arrows would step the range behind the calendar: audit of 133).
+    function rerender() {
+      // Read before render() removes the focused button (audit of 134).
+      var a = document.activeElement, wasIn = !!(a && months.contains(a));
+      var q = !wasIn ? null : a.dataset.t ? '.cal-day[data-t="' + a.dataset.t + '"]'
+        : a.dataset.from ? "." + a.className.split(" ")[0] + '[data-from="' + a.dataset.from + '"]' : null;
+      // A week across two months has a bar in each: find it again in the same month.
+      var mo = wasIn && a.closest(".cal-month"), mt = mo && mo.querySelector(".cal-mtitle");
+      var inMonth = mt ? '.cal-mtitle[data-from="' + mt.dataset.from + '"]' : null;
+      var st = months.scrollTop, atEnd = months.scrollHeight - st - months.clientHeight < 8;
+      render();
+      months.scrollTop = atEnd ? months.scrollHeight : st;
+      if (!wasIn) return;
+      var home = inMonth && months.querySelector(inMonth);
+      home = home && home.closest(".cal-month");
+      var f = (q && ((home && home.querySelector(q)) || months.querySelector(q))) || months.querySelector(".cal-day.in") || months.querySelector(".cal-day.today");
+      if (f) f.focus({ preventScroll: true });
+    }
+    function update() {
+      if (by && dataKey === key()) return;
+      ensure().then(function () { if (open() && !drag) rerender(); });
+    }
+    function show() {
+      clearTimeout(closeT);
+      // A finger has no shift key: the hint names the hold instead.
+      if (window.matchMedia && window.matchMedia("(pointer: coarse)").matches) $("cal-hint").textContent = say("cal.hint.touch");
+      panel.hidden = false; btn.setAttribute("aria-expanded", "true");
+      render();
+      months.scrollTop = months.scrollHeight;
+      var f = months.querySelector(".cal-day.in") || months.querySelector(".cal-day.today");
+      if (f) f.focus({ preventScroll: true });
+      if (!by) sel.textContent = say("cal.loading");
+      update();
+    }
+    function close(refocus) {
+      clearTimeout(closeT);
+      if (!open()) return;
+      panel.hidden = true; btn.setAttribute("aria-expanded", "false");
+      drag = null; clearTimeout(hold);
+      if (refocus) btn.focus();
+    }
+    // Apply a stretch, let it glow a moment, then get out of the way of the numbers.
+    function pick(span, keyboard) {
+      span = clamp(span);
+      if (span.to <= span.from) return;
+      setDays(span);
+      mark("pre", null); mark("in", span); months.classList.add("has-sel"); paintSel(span);
+      clearTimeout(closeT);
+      closeT = setTimeout(function () { close(!!keyboard); }, REDUCED ? 0 : 320);
+    }
+    function dayAt(e) {
+      var n = document.elementFromPoint(e.clientX, e.clientY);
+      n = n && n.closest ? n.closest(".cal-day[data-t]") : null;
+      return n && !n.disabled ? +n.dataset.t : null;
+    }
+    // Shift-tap extends from the start of the whole-day stretch on screen.
+    function anchorFor(t, shift) {
+      var c = shift ? current() : null;
+      return c ? c.from : t;
+    }
+    months.addEventListener("pointerdown", function (e) {
+      if (e.button) return;
+      var n = e.target.closest(".cal-day[data-t]");
+      if (!n || n.disabled) return;
+      var t = +n.dataset.t;
+      drag = { a: anchorFor(t, e.shiftKey), b: t, id: e.pointerId, touch: e.pointerType === "touch", armed: e.pointerType !== "touch", moved: false };
+      if (drag.touch) {
+        // A phone scrolls the months with the same finger: hold still to start a stretch.
+        hold = setTimeout(function () { if (drag && !drag.moved) { drag.armed = true; mark("pre", F.daySpan(drag.a, drag.b)); if (navigator.vibrate) navigator.vibrate(8); } }, 380);
+      } else {
+        e.preventDefault();
+        try { months.setPointerCapture(e.pointerId); } catch (x) {}
+      }
+      mark("pre", F.daySpan(drag.a, drag.b)); paintSel(F.daySpan(drag.a, drag.b));
+    });
+    months.addEventListener("pointermove", function (e) {
+      if (!drag) {
+        var h = e.pointerType === "mouse" ? dayAt(e) : null;
+        if (h != null) paintSel({ from: h, to: F.addDays(h, 1) });
+        return;
+      }
+      if (!drag.armed) { drag.moved = true; return; }
+      var t = dayAt(e);
+      if (t == null || t === drag.b) return;
+      drag.b = t; drag.moved = true;
+      var sp = F.daySpan(drag.a, drag.b);
+      mark("pre", sp); paintSel(sp);
+    });
+    // While a phone stretch is armed the finger drags days, not the list.
+    months.addEventListener("touchmove", function (e) { if (drag && drag.armed && drag.touch) e.preventDefault(); }, { passive: false });
+    function end(e) {
+      clearTimeout(hold);
+      if (!drag) return;
+      var d = drag; drag = null;
+      if (e.type === "pointercancel" || (d.touch && d.moved && !d.armed)) { mark("pre", null); paintSel(); return; }
+      pick(F.daySpan(d.a, d.b));
+    }
+    months.addEventListener("pointerup", end);
+    months.addEventListener("pointercancel", end);
+    months.addEventListener("pointerleave", function (e) { if (!drag && e.pointerType === "mouse") paintSel(); });
+    months.addEventListener("click", function (e) {
+      var n = e.target.closest("button");
+      if (!n) return;
+      if (n.classList.contains("cal-wk") || n.classList.contains("cal-mtitle")) return pick({ from: +n.dataset.from, to: +n.dataset.to }, e.detail === 0);
+      // Keyboard (Enter, Space): pointer clicks were handled on pointerup.
+      if (e.detail === 0 && n.dataset.t) { var t = +n.dataset.t; pick(F.daySpan(anchorFor(t, e.shiftKey), t), true); }
+    });
+    months.addEventListener("keydown", function (e) {
+      var n = e.target.closest && e.target.closest(".cal-day[data-t]");
+      var step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 }[e.key];
+      if (!n || !step) return;
+      e.preventDefault(); e.stopPropagation();
+      var to = months.querySelector('.cal-day[data-t="' + F.addDays(+n.dataset.t, step) + '"]');
+      if (to && !to.disabled) { to.focus(); paintSel({ from: +to.dataset.t, to: F.addDays(+to.dataset.t, 1) }); }
+    });
+    panel.querySelector(".cal-quick").addEventListener("click", function (e) {
+      var b = e.target.closest("[data-q]");
+      if (b) pick(F.presetDays(b.dataset.q, Date.now()), e.detail === 0);
+    });
+    $("cal-close").addEventListener("click", function () { close(true); });
+    // A tap outside closes it (the ranges keep working: the chip toggles it).
+    document.addEventListener("pointerdown", function (e) {
+      if (open() && !panel.contains(e.target) && !btn.contains(e.target)) close(false);
+    });
+    // Tab stays inside while it is open, like the project sheet.
+    panel.addEventListener("keydown", function (e) {
+      if (e.key !== "Tab") return;
+      var f = Array.prototype.filter.call(panel.querySelectorAll("button:not([disabled])"), function (x) { return x.offsetParent !== null; });
+      if (!f.length) return;
+      var i = f.indexOf(document.activeElement);
+      if (e.shiftKey && i <= 0) { e.preventDefault(); f[f.length - 1].focus(); }
+      else if (!e.shiftKey && i === f.length - 1) { e.preventDefault(); f[0].focus(); }
+    });
+    return {
+      isOpen: open, close: close,
+      toggle: function () { if (open()) close(true); else show(); },
+      // A new range, currency or language: the open calendar follows.
+      refresh: function () { if (open() && !drag) { rerender(); update(); } }
+    };
   })();
 
   // -------------------------------------------------------------------------------------
@@ -2382,6 +2746,7 @@
           var e = new Error(r.status === 409 && j.file ? say("sheet.err.conflict", { file: j.file }) : (j.error || "HTTP " + r.status));
           e.code = j.error_code || "";
           e.tag = j.tag || "";
+          e.kind = j.kind || "";
           e.status = r.status;
           throw e;
         }
@@ -2558,6 +2923,7 @@
     var d = S.data;
     if (!d) return;
     paintRanges(); paintStatus();
+    if (cal) cal.refresh();
     var cz0 = S.cursor && d.cursor ? d.cursor.totals : { tokens: 0, usd: 0 }, az = agentTotals(d);
     var cz = { tokens: cz0.tokens + az.tokens, usd: cz0.usd + az.usd };  // Cursor plus the shown agents
     var cl = d.totals;
@@ -2652,23 +3018,96 @@
   // -------------------------------------------------------------------------------------
   // Loop, resize, keys
   // -------------------------------------------------------------------------------------
-  var lastT = performance.now();
+  // Frame governor (L-288, F.frameGap): every display frame while something moves fast,
+  // CALM_FPS at rest, BLUR_FPS on an unfocused window, nothing in a hidden tab. Events
+  // (a live call, a spark, input, a new summary) wake it at once through wake().
+  var lastT = performance.now(), rafId = 0, wakeTimer = null, lastInput = 0, looping = false, wokeInLoop = false;
   function loop(t) {
+    rafId = 0; looping = true; wokeInLoop = false;
     var dt = t - lastT; lastT = t;
-    hero.frame(Math.min(dt, 100));
-    eco.tick(dt, t);
-    ecg.draw(t);
-    river.draw(t);
-    requestAnimationFrame(loop);
+    var busy = hero.frame(Math.min(dt, 100));
+    busy = eco.tick(dt, t) || busy;
+    busy = ecg.draw(t) || busy;
+    river.draw(t, dt);
+    motion.step(t);
+    looping = false;
+    schedule(busy || wokeInLoop || t - lastInput < 1200, t);
   }
-  function resizeAll() { eco.resize(); ecg.resize(); river.resize(); drawAll(); }
+  function schedule(busy, t) {
+    var gap = F.frameGap({ busy: busy, focused: document.hasFocus(), hidden: document.hidden });
+    if (gap === Infinity) return;  // visibilitychange wakes it
+    if (gap <= 0) { rafId = requestAnimationFrame(loop); return; }
+    // The timer only picks the moment; the frame itself is still drawn in step with the display.
+    // Counted from this frame's start and 4 ms early (L-290, L-291): set after the frame's
+    // work, a full gap landed just past the refresh and a 30 fps rest ran at 20; 8 ms early
+    // sometimes caught the 3rd refresh of a 120 Hz screen (Chrome rounds timers down).
+    var wait = Math.max(0, (t || performance.now()) + gap - 4 - performance.now());
+    wakeTimer = setTimeout(function () { wakeTimer = null; rafId = requestAnimationFrame(loop); }, wait);
+  }
+  function wake() {
+    if (looping) { wokeInLoop = true; return; }  // the frame being drawn schedules the next
+    if (rafId || document.hidden) return;
+    if (wakeTimer) { clearTimeout(wakeTimer); wakeTimer = null; }
+    rafId = requestAnimationFrame(loop);
+  }
+  function poke() { lastInput = performance.now(); wake(); }
+  ["pointermove", "pointerdown", "pointerup", "wheel", "keydown", "touchstart", "scroll"].forEach(function (k) {
+    window.addEventListener(k, poke, { passive: true, capture: true });
+  });
+  window.addEventListener("focus", wake);
+  window.addEventListener("blur", wake);
+  document.addEventListener("visibilitychange", wake);
+
+  // Infinite CSS animations (the heart, the water's waves and bubbles, the river's moments)
+  // advance on the governor's frames instead of every display frame: each is paused once and
+  // set to where the timeline says it should be, so it looks the same at any rate. The nebula,
+  // a 48 s drift, moves twice a second and stands still while the window is not focused or
+  // the tab is hidden, resuming from the same point (the house-style ambient rule).
+  var motion = (function () {
+    var list = [], scanned = -1e9, slowEl = 0, slowPrev = 0, slowSet = -1e9;
+    function scan() {
+      list = list.filter(function (a) { return a.playState !== "idle" && a.effect && a.effect.target && a.effect.target.isConnected; });
+      document.getAnimations().forEach(function (a) {
+        if (a.__lt || a.playState !== "running" || !a.effect || a.startTime == null) return;
+        var tm = a.effect.getTiming();
+        if (tm.iterations !== Infinity) return;  // feedback (a hit, a floater) keeps its own pace
+        var tg = a.effect.target, slow = !!(tg && tg.classList && tg.classList.contains("nebula"));
+        a.__lt = { base: a.startTime, slow: slow, el: slow ? (document.timeline.currentTime - a.startTime) : 0 };
+        a.pause();
+        list.push(a);
+      });
+    }
+    function step(now) {
+      if (now - scanned > 1000) { scanned = now; scan(); }
+      var tl = document.timeline.currentTime, active = document.hasFocus() && !document.hidden;
+      if (active) slowEl += Math.min(now - slowPrev, 1000);
+      slowPrev = now;
+      var slowDue = active && now - slowSet >= 500;
+      if (slowDue) slowSet = now;
+      for (var i = 0; i < list.length; i++) {
+        var a = list[i], s = a.__lt;
+        if (s.slow) { if (slowDue) a.currentTime = (s.el + slowEl) * a.playbackRate; }
+        else a.currentTime = (tl - s.base) * a.playbackRate;
+      }
+    }
+    return { step: step };
+  })();
+
+  function resizeAll() { eco.resize(); ecg.resize(); river.resize(); drawAll(); wake(); }
   var rz = null;
   window.addEventListener("resize", function () { clearTimeout(rz); rz = setTimeout(resizeAll, 120); });
   document.addEventListener("keydown", function (e) {
     if (e.metaKey || e.ctrlKey || e.altKey || /input|textarea/i.test(e.target.tagName)) return;
     var k = e.key.toLowerCase();
-    if (k === "escape") return closeSheet();
+    if (k === "escape") { if (cal.isOpen()) return cal.close(true); return closeSheet(); }
     if (!$("sheet").hidden) return;  // the open sheet is modal: no shortcuts behind it
+    if (k === "d") return cal.toggle();
+    // Arrows too: on a Spanish keyboard [ and ] need Option, which shortcuts ignore.
+    var inList = e.target.closest && e.target.closest("#days, #cal, #rank, .q-list");
+    // With the calendar open the arrows belong to it, wherever the focus went.
+    if (cal.isOpen() && /^Arrow/.test(e.key)) return;
+    if (e.key === "[" || (e.key === "ArrowLeft" && !inList)) return stepBy(-1);
+    if (e.key === "]" || (e.key === "ArrowRight" && !inList)) return stepBy(1);
     if (k === "r") return load();
     if (k === "t") return themeBtn.click();
     if (k === "c") return $("currency").click();
@@ -2686,6 +3125,8 @@
   var loadedDay = new Date().toDateString();
   setInterval(function () {
     paintStatus(); paintEcgText();
+    // A picked stretch does not reload, but its "›" may open up at midnight.
+    if (S.custom) paintRanges();
     if (S.custom || !S.loadedAt || loading) return;
     var day = new Date().toDateString();
     if ((S.range === "hoy" && day !== loadedDay) || (S.range !== "todo" && Date.now() - S.loadedAt > 300000)) {
@@ -3118,6 +3559,12 @@
     var l = ctl && ctl.launch;
     return l && l.pending ? l.tag : ((ctl && ctl.activation) || {}).tag;
   }
+  // What the running run does: our own launch's verb until the command reports its kind.
+  function runKind(ctl) {
+    var l = ctl && ctl.launch, act = (ctl && ctl.activation) || {};
+    // The server says which run it launched, so other open pages name it too (audit of 115).
+    return l && l.pending ? (l.kind || QC.mineKind || "activate") : (act.kind || "activate");
+  }
   function rankOf(tag) {
     var o = QC.data && QC.data.order || [], i = o.indexOf(tag);
     return i < 0 ? 99 : i;
@@ -3136,6 +3583,16 @@
       head.appendChild(b);
     }
     if (ctl.busy && runningTag(ctl) === a.tag) card.dataset.switching = "1";
+    if (info && info.paused) {
+      // L-280: a paused account is never chosen and its tabs are moved off it.
+      card.dataset.paused = "1";
+      // The pause says it all: the "outgoing" badge goes, so the name keeps its room.
+      var gone = head.querySelector(".q-out");
+      if (gone) gone.remove();
+      var p = node("span", "q-paused", say("control.paused"));
+      p.title = say("control.paused.tip");
+      head.appendChild(p);
+    }
     if (info && info.score != null) card.title += " · " + say("control.score", { score: info.score.toFixed(1) });
     card.dataset.control = "1";
     card.tabIndex = 0;
@@ -3156,7 +3613,7 @@
       // launch): a later run from elsewhere is never announced as ours (audit of 80).
       if (QC.mine && Date.now() - QC.mineClick > 2400000) QC.mine = 0;
       // The "switching" note stays while our run lasts, not 12 s (audit of 80).
-      if (d.busy && QC.mine) setNote(say("control.switching", { tag: runningTag(d) || "?" }), "busy");
+      if (d.busy && QC.mine) setNote(say(runKind(d) === "drain" ? "control.draining" : "control.switching", { tag: runningTag(d) || "?" }), "busy");
       if (was && !d.busy) { finishedNote(d); loadAccounts(true); }
       renderAccounts();
     }).catch(function () {}).then(function () {
@@ -3183,7 +3640,11 @@
     if (!QC.mine) return;
     var act = d.activation || {}, launch = d.launch || {};
     // The server judges its own launch (no viewer clock involved, audit of 78).
-    if (launch.failed && launch.started_ms === QC.mine) { QC.mine = 0; setNote(say("control.err.launch"), "error"); return; }
+    if (launch.failed && launch.started_ms === QC.mine) {
+      QC.mine = 0;
+      setNote(say(QC.mineKind === "drain" ? "control.err.drainlaunch" : "control.err.launch"), "error");
+      return;
+    }
     if (act.phase !== "done") return;
     // Ours: the launch this server reports, or after a restart of Latidos (no launch kept)
     // a run the command started after our click; both times are the server machine's
@@ -3192,6 +3653,7 @@
                                  : QC.mine > 0 && Date.parse(act.started_at || "") >= QC.mine - 500;
     if (!ours) return;
     QC.mine = 0;
+    if (act.kind === "drain") return drainedNote(act);
     if (act.ok) {
       var t = act.tabs || {}, moved = (t.continued || 0) + (t.finished || 0) + (t.old_error || 0);
       setNote(say("control.done", { tag: act.tag, n: moved }) + (t.left ? " " + say("control.done.left", { n: t.left }) : ""), "ok");
@@ -3201,22 +3663,87 @@
       setNote(say(key, { tag: act.tag || "?" }), "error");
     }
   }
+  function drainedNote(act) {
+    if (act.ok) {
+      // Every tab ended counts as moved, the stuck ones too (named below); only "left" and
+      // "gone" stayed where they were (audit of 113).
+      var t = act.tabs || {}, moved = 0;
+      Object.keys(t).forEach(function (k) { if (k !== "left" && k !== "gone") moved += t[k] || 0; });
+      var text = say("control.drained", { tag: act.tag, to: act.to || "?", n: moved });
+      // Cut tabs whose chat did not carry on by itself (audit of 112).
+      var stuck = act.stuck || [];
+      if (stuck.length) text += " " + say("control.drained.stuck", { n: stuck.length, names: stuck.join("; ") });
+      if (act.other_sessions) text += " " + say("control.drained.other", { n: act.other_sessions });
+      // A move that did not finish may have ended tabs without "continue" (audit of 115).
+      if (act.move_finished === false) text = say("control.err.drainunfinished", { tag: act.tag }) + " " + text;
+      return setNote(text, stuck.length || act.move_finished === false ? "error" : "ok");
+    }
+    var info = ctlAccount(act.tag), paused = !!(info && info.paused);
+    var key = { busy: paused ? "control.err.drainbusy" : "control.err.lockwait", stale: "control.err.drainstale",
+                crashed: "control.err.draincrashed", default_spent: "control.err.drainspent",
+                default_paused: "control.err.drainpaused", changed_by_hand: "control.err.drainchanged",
+                resumed: "control.err.drainresumed",
+                no_target: "control.err.notarget", switch_failed: "control.err.switch",
+                active_not_paused: "control.err.drainactive" }[act.error] || "control.err.crashed";
+    setNote(say(key, { tag: act.error === "switch_failed" ? (act.to || "?") : (act.tag || "?"), to: act.to || "?" }), "error");
+  }
   // Server errors in the page's language, by code (audit of 77).
   function errText(e, key) {
-    if (e.code === "busy") return say("control.err.busy", { tag: e.tag || "?" });
+    if (e.code === "busy") return say(e.kind === "drain" ? "control.err.busy.drain" : "control.err.busy", { tag: e.tag || "?" });
     if (e.code === "no_control") return say("control.off");
+    if (e.code === "last_account") return say("control.err.lastaccount");
     if (!e.status) return say(key, { msg: say("control.err.network") });
     return say(key, { msg: "HTTP " + e.status });
   }
-  function activate(tag) {
-    closeMenu();
-    setNote(say("control.switching", { tag: tag }), "busy");
+  // A long run is ours from the click: the note and the pulsing card show it at once.
+  function markRun(tag, kind) {
+    setNote(say(kind === "drain" ? "control.draining" : "control.switching", { tag: tag }), "busy");
     QC.wasBusy = true;
-    if (QC.data) { QC.data.busy = true; QC.data.activation = { tag: tag, phase: "switching" }; renderAccounts(); }
+    if (QC.data) { QC.data.busy = true; QC.data.activation = { tag: tag, kind: kind, phase: "switching" }; renderAccounts(); }
     QC.mine = -1;          // until the server says which launch is ours
+    QC.mineKind = kind;
     QC.mineClick = Date.now();
     QC.cut = QC.req;       // answers to earlier requests are ignored
     clearTimeout(QC.timer);
+  }
+  // L-280: move every tab of an account off it now, busy ones too.
+  function drainAcct(tag) {
+    closeMenu();
+    markRun(tag, "drain");
+    postJSON("/api/claude-control/drain", { tag: tag }).then(function (r) { QC.mine = r.started_ms || -1; loadControl(true); })
+      .catch(function (e) { QC.wasBusy = false; QC.mine = 0; setNote(errText(e, "control.err.drainstart"), "error"); loadControl(true); });
+  }
+  // L-280: pause (never chosen, emptied by the auto switch) or resume an account.
+  function pauseAcct(tag, on) {
+    closeMenu();
+    var info = ctlAccount(tag), prev = info ? info.paused : null;
+    if (info) { info.paused = on; renderAccounts(); }  // instant, the server confirms
+    postJSON("/api/claude-control/pause", { tag: tag, paused: on }).then(function (r) {
+      var d = r.drain;
+      if (on && d && d.started) {
+        markRun(tag, "drain");
+        QC.mine = d.started_ms || -1;
+      } else {
+        // Which note is true (audit of 117): another run busy, the move failed to start, or a
+        // paused active account the auto switch (off) will not leave.
+        var autoOn = !!(QC.data && QC.data.auto && QC.data.auto.enabled), wasActive = QC.data && QC.data.active === tag;
+        var key = !on ? "control.resumed"
+          : wasActive && !autoOn && !(d && d.started) ? "control.paused.stays"
+          : d && d.error_code === "busy" ? "control.paused.later"
+          : d && d.error_code ? "control.paused.nostart" : "control.paused.done";
+        setNote(say(key, { tag: tag }), d && d.error_code && d.error_code !== "busy" ? "error" : "ok");
+      }
+      loadControl(true);
+    }).catch(function (e) {
+      if (info) { info.paused = prev; renderAccounts(); }
+      setNote(errText(e, on ? "control.err.pause" : "control.err.resume"), "error");
+      // A timeout can come after the file was written: the server says what holds (audit of 116).
+      loadControl(true);
+    });
+  }
+  function activate(tag) {
+    closeMenu();
+    markRun(tag, "activate");
     postJSON("/api/claude-control/activate", { tag: tag }).then(function (r) { QC.mine = r.started_ms || -1; loadControl(true); })
       // Accepted (audit of 80): a Latidos restart between the launch and this answer reads
       // as a network error here although the run goes on; the pulsing card still shows it.
@@ -3281,12 +3808,28 @@
       } else if (ctl.error_code) {
         m.appendChild(node("div", "q-mx", say("control.err.state")));
       } else {
-        var isActive = ctl.active === tag, busy = !!ctl.busy;
-        menuItem(m, isActive ? say("control.menu.active") : say("control.menu.activate", { tag: acc.label || tag }),
+        var isActive = ctl.active === tag, busy = !!ctl.busy, paused = !!(info && info.paused);
+        menuItem(m, isActive ? say("control.menu.active")
+                 : say(paused ? "control.menu.activate.resume" : "control.menu.activate", { tag: acc.label || tag }),
                  function () { activate(tag); },
                  { cls: "q-mi-main", disabled: isActive || busy || (info && !info.usable && !info.fresh),
-                   why: busy ? say("control.err.busy", { tag: runningTag(ctl) || "?" }) : "" });
+                   why: busy ? say(runKind(ctl) === "drain" ? "control.err.busy.drain" : "control.err.busy", { tag: runningTag(ctl) || "?" }) : "" });
         if (info && info.spent && !isActive) m.appendChild(node("div", "q-mx q-warnline", say("control.menu.spent")));
+        // L-280: force the tabs off it now, or pause it until resumed.
+        m.appendChild(node("div", "q-msep"));
+        var tabs = info ? info.cursor_tabs : null;
+        // The active account can be drained only once paused: the drain leaves it first.
+        menuItem(m, say("control.menu.drain", { n: tabs == null ? "?" : tabs }), function () { drainAcct(tag); },
+                 { disabled: (isActive && !paused) || busy || (tabs === 0 && !isActive),
+                   why: isActive && !paused ? say("control.menu.drain.active") : busy ? say(runKind(ctl) === "drain" ? "control.err.busy.drain" : "control.err.busy", { tag: runningTag(ctl) || "?" })
+                        : tabs === 0 ? say("control.menu.drain.none") : "" });
+        var others = (ctl.accounts || []).filter(function (x) { return x.tag !== tag && !x.paused; }).length;
+        menuItem(m, say(paused ? "control.menu.resume" : "control.menu.pause"), function () { pauseAcct(tag, !paused); },
+                 { disabled: !paused && others === 0, why: !paused && others === 0 ? say("control.err.lastaccount") : "" });
+        var autoOn = !!(ctl.auto && ctl.auto.enabled);
+        if (paused) m.appendChild(node("div", "q-mx q-warnline", say(!isActive ? "control.menu.paused"
+          : autoOn ? "control.menu.paused.active" : "control.menu.paused.active.off")));
+        if (info && info.other_sessions) m.appendChild(node("div", "q-mx", say("control.menu.other", { n: info.other_sessions })));
         var r = rankOf(tag), n = (ctl.order || []).length;
         m.appendChild(node("div", "q-msep"));
         menuItem(m, say("control.menu.first"), function () { closeMenu(); moveTag(tag, 0); }, { disabled: r === 0 });
@@ -3446,5 +3989,5 @@
   loadAccounts();
   loadControl();
   loadLogins();
-  requestAnimationFrame(loop);
+  wake();
 })();

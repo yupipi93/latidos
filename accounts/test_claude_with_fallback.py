@@ -416,7 +416,8 @@ class LimitDetection(unittest.TestCase):
         self.assertTrue(cwf.classify_failure("lt", 1, self.lines(real, {"type": "result", "is_error": True, "result": ""}), b"")[1])
 
     def test_update_state_merges_concurrent_writes(self):
-        # Audit of 109, minor 3: another wrapper's update survives ours.
+        # Audit of 109, minor 3: another wrapper's update survives ours. The writers wait
+        # up to 60 s for the lock: with the 2 s default a busy machine skipped one by design.
         tmp = Path(tempfile.mkdtemp(prefix="cwf-merge-"))
         self.addCleanup(shutil.rmtree, tmp, True)
         with mock.patch.object(cwf, "STATE", tmp / "claude-fallback.json"):
@@ -427,7 +428,7 @@ class LimitDetection(unittest.TestCase):
             procs = [subprocess.Popen([sys.executable, "-c",
                                        "import importlib.util,sys;sys.path.insert(0,%r);import testsupport;"
                                        "s=importlib.util.spec_from_file_location('w',%r);m=importlib.util.module_from_spec(s);"
-                                       "s.loader.exec_module(m);from pathlib import Path;m.STATE=Path(%r);"
+                                       "s.loader.exec_module(m);from pathlib import Path;m.STATE=Path(%r);m.LOCK_WAIT_SECONDS=60;"
                                        "[m.update_state({'k%%d_%%d'%%(%d,i):1.0}) for i in range(20)]"
                                        % (str(HERE), str(SCRIPT), str(tmp / "claude-fallback.json"), n)])
                      for n in range(4)]

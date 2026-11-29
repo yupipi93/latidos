@@ -55,7 +55,8 @@ POOL_TOOL = Path(__file__).resolve().parent / "claude-shared-pool.py"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import accounts_config  # noqa: E402  (sibling module: the accounts from the user config)
 CFG = accounts_config.CONFIG
-ACCOUNTS = {a.tag: {"home": a.home_form, "dir": a.dir, "email": a.email} for a in CFG.accounts}
+ACCOUNTS = {a.tag: {"home": a.home_form, "dir": a.dir, "email": a.email, "who": a.expected(), "acct": a}
+            for a in CFG.accounts}
 
 
 def tag_for_dir(cfg: str) -> str:
@@ -134,7 +135,8 @@ def live_sessions(pid: int) -> list[tuple[int, str, str]]:
     return sessions
 
 
-def auth_email(tag: str) -> str | None:
+def auth_identity(tag: str) -> tuple[str | None, str | None, str | None]:
+    """(email, orgId, orgName) of the account's login, all None when it is not logged in."""
     env = dict(os.environ)
     env.pop("CLAUDE_CONFIG_DIR", None)
     if ACCOUNTS[tag]["home"]:
@@ -143,8 +145,11 @@ def auth_email(tag: str) -> str | None:
         res = subprocess.run(["claude", "auth", "status"], env=env, capture_output=True, text=True, timeout=30)
         data = json.loads(res.stdout)
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
-        return None
-    return data.get("email") if data.get("loggedIn") else None
+        return None, None, None
+    if not isinstance(data, dict) or not data.get("loggedIn"):
+        return None, None, None
+    text = lambda k: data.get(k) if isinstance(data.get(k), str) and data.get(k) else None
+    return text("email"), text("orgId"), text("orgName")
 
 
 def restart_app() -> None:
@@ -182,11 +187,12 @@ def switch(tag: str, restart: bool, quiet: bool) -> int:
     if quiet and configured_tag(load_settings()) == tag:
         return 0
 
-    email = auth_email(tag)
-    if email != acc["email"]:
+    email, org_id, org_name = auth_identity(tag)
+    if not acc["acct"].login_matches(email, org_id):
         login = (f"CLAUDE_CONFIG_DIR={acc['home']} command claude /login" if acc["home"]
                  else "(unset CLAUDE_CONFIG_DIR; command claude /login)")
-        print(f"❌ {tag} is not logged in as {acc['email']} (got {email}). Log in first: {login}")
+        got = f"{email} ({org_name})" if email and org_name else email
+        print(f"❌ {tag} is not logged in as {acc['who']} (got {got}). Log in first: {login}")
         return 1
 
     # Threads resume only if the transcripts are in the shared pool.
@@ -210,7 +216,7 @@ def switch(tag: str, restart: bool, quiet: bool) -> int:
 
     if restart and pid:
         restart_app()
-        print(f"✅ T3 Code on {tag} ({acc['email']}), app restarted: every thread resumes on it")
+        print(f"✅ T3 Code on {tag} ({acc['who']}), app restarted: every thread resumes on it")
         return 0
 
     time.sleep(2)
@@ -220,7 +226,7 @@ def switch(tag: str, restart: bool, quiet: bool) -> int:
         for child, old, resume in stale:
             print(f"  pid {child}  account {old}  session {resume}")
         print("   accounts/t3-claude-account.py --restart moves them now (interrupts any running turn)")
-    print(f"✅ T3 Code on {tag} ({acc['email']}): new turns and resumed threads use it")
+    print(f"✅ T3 Code on {tag} ({acc['who']}): new turns and resumed threads use it")
     return 0
 
 

@@ -61,9 +61,12 @@ class Control(unittest.TestCase):
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
-        self.real_mtime = REAL_STATE.stat().st_mtime if REAL_STATE.exists() else None
-        self.addCleanup(lambda: self.assertEqual(
-            REAL_STATE.stat().st_mtime if REAL_STATE.exists() else None, self.real_mtime, "real state written"))
+        # Every state path points at the temp dir, so nothing here can write the real state
+        # (audit of 113: a modification-time guard on the real file raced the real
+        # LaunchAgent, which writes it every minute).
+        for path in (cas.STATE, cas.LOCK, cas.OFF, cas.CUT_MOVES, ctl.ACTIVATION, ctl.RUN_LOCK):
+            self.assertTrue(str(path).startswith(str(self.tmp)), path)
+        self.assertNotEqual(cas.STATE, REAL_STATE)
 
     def test_order_writes_the_file_and_keeps_every_account(self):
         code, out = run("order", "na,lt")

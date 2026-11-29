@@ -34,6 +34,10 @@ and the audit notes quoted below (A-items of the backlog it was built with).
            automatic switch (and no manual one since), every tick moves those that
            became so; paused while the account switched to is spent itself.
 
+  pause    (L-280) an account paused from Latidos is never chosen; the default is left
+           on the next tick when it is paused, and the Cursor tabs of a paused account are
+           moved to the default every tick, busy ones too (also with the switch disabled).
+
 No room anywhere: no switch, one notice per situation (reset times compared to the nearest
 10 minutes). At most one automatic switch per
 COOLDOWN; an account a switch moved away from on a limit error is skipped until its reset.
@@ -357,17 +361,26 @@ def ranked(quota: dict, at: dt.datetime, tags) -> list[str]:
                                        ORDER.index(t) if t in ORDER else len(ORDER)))
 
 
-def pick(quota: dict, current: str, at: dt.datetime, skip: dict | None = None) -> str | None:
+def paused_tags() -> set[str]:
+    """Accounts paused from the Latidos cards (L-280): never chosen, emptied every tick."""
+    return set(accounts_config.read_paused()) & set(ACCOUNTS)
+
+
+def pick(quota: dict, current: str, at: dt.datetime, skip: dict | None = None, free_only: bool = False) -> str | None:
     """The account to move to, or None: among those with fresh numbers and room, the best
     score (weekly room first, priority as a small bonus: the owner, 2026-11-16); paid extra
     usage only as the last resort, in priority order. `skip`: {tag: until} of accounts left
     on a limit error or whose switch failed, skipped until then."""
     skip = skip or {}
+    paused = paused_tags()
     def allowed(t: str) -> bool:
-        return t != current and not ((parse_time(skip.get(t)) or at) > at)
+        return t != current and t not in paused and not ((parse_time(skip.get(t)) or at) > at)
     roomy = [t for t in ORDER if allowed(t) and has_room(quota.get(t), at)]
     if roomy:
         return ranked(quota, at, roomy)[0]
+    if free_only:
+        # Leaving a paused account is never worth paid extra usage (audit of 113).
+        return None
     for t in ORDER:
         if allowed(t) and usable(quota.get(t), at):
             return t
@@ -401,16 +414,17 @@ def upgrade_target(quota: dict, current: str, at: dt.datetime, skip: dict) -> st
     # The account in use is judged on its week only: its 5-hour window running low is not a
     # reason to leave it (spent, it switches anyway; audit of 43: leaving it just before
     # its window refilled meant coming back 30 minutes later).
+    paused = paused_tags()
     if paying(quota.get(current), at):
         # Billing extra usage: any account with free room, as a switch down would pick
         # (A-03: paid usage is the last resort; audit of 45).
-        free = [t for t in ORDER if t != current and not (parse_time(skip.get(t)) or at) > at
+        free = [t for t in ORDER if t != current and t not in paused and not (parse_time(skip.get(t)) or at) > at
                 and has_room(quota.get(t), at)]
         return ranked(quota, at, free)[0] if free else None
     mine = current_score(current, quota.get(current), at)
     if mine is None:
         return None
-    for t in ranked(quota, at, [t for t in ORDER if t != current]):
+    for t in ranked(quota, at, [t for t in ORDER if t != current and t not in paused]):
         if (parse_time(skip.get(t)) or at) > at or not is_fresh(quota.get(t), at):
             continue
         s, w = rooms(quota.get(t), at)
@@ -638,6 +652,98 @@ def move_safe_tabs(scope: str = "safe-quiet") -> str:
     return run([sys.executable, str(CURSOR_TOOL), "--move-open", "--scope", scope, "--summary"], timeout=1200)[1]
 
 
+def drain_tabs(tag: str) -> str:
+    """Move every Cursor tab of a paused account to the current one, busy or waiting ones
+    too (scope "all": the owner asked to stop spending that account, L-280); the cut ones
+    get "continúa" on the new account."""
+    return run([sys.executable, str(CURSOR_TOOL), "--move-open", "--from", tag, "--scope", "all", "--summary"],
+               timeout=1200)[1]
+
+
+CURSOR_EXTENSIONS = str(Path(os.environ.get("CURSOR_EXTENSIONS_DIR", HOME / ".cursor" / "extensions"))).rstrip("/") + "/"
+
+
+PS_TIMEOUT = 6  # well inside the control's 15 s (pause) and 25 s (state) budgets
+
+
+def cursor_pids(pids) -> set[int] | None:
+    """The PIDs among `pids` run by Cursor's extension, the only kind --move-open can move (a
+    VS Code tab has the same entrypoint; audit of 112). One ps call for all of them; None when
+    ps failed or timed out (unknown, never "none": audit of 113)."""
+    pids = [int(p) for p in pids]
+    if not pids:
+        return set()
+    try:
+        out = subprocess.run(["ps", "-o", "pid=,command=", "-p", ",".join(map(str, pids))],
+                             capture_output=True, text=True, timeout=PS_TIMEOUT).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = set()
+    for line in out.splitlines():
+        head, _, cmd = line.strip().partition(" ")
+        if head.isdigit() and CURSOR_EXTENSIONS in cmd:
+            found.add(int(head))
+    return found
+
+
+def cursor_tabs_on(tag: str) -> int | None:
+    """Live Cursor conversations of one account; None when unknown (ps failed)."""
+    vscode = [x["pid"] for x in live_sessions(tag) if x.get("entrypoint") == "claude-vscode"]
+    found = cursor_pids(vscode)
+    return None if found is None else len(found)
+
+
+def default_spent(state: dict, current: str, at: dt.datetime) -> bool:
+    """The default cannot take more work now: no account to switch to, confirmed or counted
+    spent, or billing paid extra usage. Tabs are never moved into it (release 9, audits of
+    112 and 113)."""
+    sc = state.get("spent_confirmed") or {}
+    rep_ = read_cache().get(current)
+    # `no_target` is kept current only by enabled ticks: with the switch off it may be a
+    # leftover (audit of 115).
+    return bool(state.get("no_target") and not OFF.exists()) or (
+        sc.get("tag") == current and (parse_time(sc.get("until")) or at) > at) or bool(
+        is_fresh(rep_, at) and (spent_windows(rep_, at) or paying(rep_, at))) or bool(
+        # Live limit errors, the tick's main sign of a spent account, even when the numbers
+        # are old or do not count that limit (audit of 116).
+        fresh_limit_errors(current, at) or recent_limit_error(current, at))
+
+
+def drain_paused(state: dict, current: str, paused: set[str]) -> bool:
+    """Move the Cursor tabs of every paused account but `current` to it, and tell the owner
+    once about each cut tab that could not carry on by itself (audit of 112). True when the
+    default changed by hand during a move: the caller stops there."""
+    for t in sorted(paused - {current}):
+        if cursor_tabs_on(t) == 0:  # unknown (None) still tries: the move finds them itself
+            continue
+        out = drain_tabs(t)
+        state["seen_at"] = now().isoformat()
+        log(f"paused {t}: tabs moved to {current}: {' | '.join(out.splitlines())[:8000]}")
+        summary = move_summary(out)
+        stuck = [e for e in (summary or []) if e.get("cut") and e.get("outcome") in STUCK]
+        told = list(state.get("stuck_told") or [])
+        # Keys carry the pause's time: a later pause of the same account is told again (audit of 115).
+        episode = accounts_config.read_paused().get(t, "")
+        new = [e for e in stuck if f"{e.get('session')}@pause:{t}:{episode}" not in told]
+        if new:
+            state["stuck_told"] = (told + [f"{e.get('session')}@pause:{t}:{episode}" for e in new])[-50:]
+        save_state(state)
+        # Once per account and pause, like the stuck notice (audit of 113: every tick before).
+        fail_key = f"nofinish@pause:{t}:{episode}"
+        if summary is None and fail_key not in told:
+            state["stuck_told"] = (list(state.get("stuck_told") or []) + [fail_key])[-50:]
+            save_state(state)
+            notify("Claude: pestañas de cuenta en pausa", f"El movimiento de las pestañas de {t} (en pausa) no terminó "
+                   "bien: revisa con claude-cursor-move y escribe continúa en las que se hayan quedado paradas.", "warn")
+        elif new:
+            notify("Claude: pestaña sin continuar",
+                   f"Sacada de {t} (en pausa) a {current} pero no ha seguido sola, escribe continúa en ella: "
+                   + "; ".join(str(e.get("name"))[:40] for e in new) + ".", "warn")
+        if current_account() != current:
+            return True
+    return False
+
+
 def move_summary(out: str) -> list[dict] | None:
     """The per-tab outcomes of a --move-open --summary run; None when the run did not finish
     (crash, timeout): then nobody knows which tabs were left without their chat."""
@@ -695,6 +801,17 @@ def tick(dry_run: bool, assume_exhausted: bool) -> int:
         state["last_kind"] = "up"
     manual = parse_time(state.get("manual_at"))
     manual_recent = bool(manual and at - manual < MANUAL_GRACE)
+    # L-280: a paused default is left at once (no grace, no cooldown, no confirmation), and
+    # the Cursor tabs still on a paused account are moved every tick, busy ones too.
+    paused = paused_tags()
+    paused_now = current in paused
+    # Not into a default that is spent itself (audit of 112, as for the follow-up move since
+    # release 9): this tick switches first and the next one moves them.
+    # Evaluated only when something is to be drained: it scans the transcripts (audit of 117).
+    if (not dry_run and not paused_now and paused - {current}
+            and not default_spent(state, current, at)):
+        if drain_paused(state, current, paused):
+            return 0  # switched by hand during the move: the next tick sees it
 
     # A failure two days old is history: its count and its notice go, so a new breakage
     # weeks later is notified again and starts at a 1-hour skip (audit of release 5).
@@ -709,7 +826,9 @@ def tick(dry_run: bool, assume_exhausted: bool) -> int:
     # busy when going back up, stayed on the other account for good), but only while some
     # Cursor tab is on another account.
     if (not dry_run and last and state.get("last_to") == current
-            and not (manual and manual > last) and not current_spent and tabs_elsewhere(current)):
+            and not (manual and manual > last) and not current_spent and not paused_now
+            and tabs_elsewhere(current)):
+        # Never into a paused default: this tick leaves it (audit of 112).
         # Not into an account that is spent itself: the moved chats would only hit its
         # limit again (audit of auto switch release 9).
         # safe-quiet after every switch: tabs stopped on the limit, and the ones idle for an
@@ -788,7 +907,7 @@ def tick(dry_run: bool, assume_exhausted: bool) -> int:
     if manual_recent and not errors and not assume_exhausted:
         counter = []
     upgrade = None
-    if not (errors or counter or assume_exhausted):
+    if not (errors or counter or assume_exhausted or paused_now):
         if state.pop("no_target", None) and not dry_run:
             save_state(state)
         # Not spent: rebalance to an account with much more room, up or down the priority
@@ -840,43 +959,46 @@ def tick(dry_run: bool, assume_exhausted: bool) -> int:
         refresh(FRESH_EVERY if state.get("no_target") else TRIGGERED_EVERY)
         # The counter alone acts only on numbers a forced read just confirmed (audit of auto
         # switch release 2: the cache alone used to be enough).
-        if not errors and not assume_exhausted and not (
+        if not errors and not assume_exhausted and not paused_now and not (
                 confirmed() and is_fresh(quota.get(current), at) and spent_windows(quota.get(current), at)):
             return 0
-        reason = (f"límite en {len(errors)} chat(s)" if errors
+        reason = ("cuenta en pausa" if paused_now
+                  else f"límite en {len(errors)} chat(s)" if errors
                   else "ventana " + "/".join("5 h" if k == "session" else "semanal" for k in counter) + " agotada"
                   if not assume_exhausted else "simulado (--assume-exhausted)")
 
     if upgrade:
         reason = (f"{upgrade} tiene bastante más margen ({describe(upgrade, quota, at)} frente a "
                   f"{describe(current, quota, at)}; prioridad {' > '.join(ORDER)})")
-    if last_try and at - last_try < COOLDOWN and not assume_exhausted:
+    if last_try and at - last_try < COOLDOWN and not assume_exhausted and not paused_now:
         return 0
 
     spent = dict(state.get("spent") or {})
     failed = dict(state.get("failed") or {})
-    target = upgrade or pick(quota, current, at, {**failed, **spent})
+    target = upgrade or pick(quota, current, at, {**failed, **spent}, free_only=paused_now)
     if not target:
         if not dry_run and not state.get("no_target"):
             state["no_target"] = True
             save_state(state)
-        fresh_tags = [t for t in ACCOUNTS if t != current and is_fresh(quota.get(t), at)]
+        fresh_tags = [t for t in ACCOUNTS if t != current and t not in paused and is_fresh(quota.get(t), at)]
+        none_head = f"{current} está en pausa" if paused_now else f"{current} sin cuota ({reason})"
         broken = [t for t in fresh_tags if has_room(quota.get(t), at) and (parse_time(failed.get(t)) or at) > at]
         if broken:
             kind = "failed"
             retry = min(parse_time(failed[t]) for t in broken)
-            msg = (f"{current} sin cuota ({reason}) y el cambio a {', '.join(broken)} falló "
+            msg = (f"{none_head} y el cambio a {', '.join(broken)} falló "
                    f"(¿login caducado? `claude-accounts`). Próximo intento a las {retry.astimezone():%H:%M}.")
         elif not fresh_tags:
             kind = "nodata"
-            msg = f"{current} sin cuota ({reason}) y no tengo datos de cuota recientes de las otras cuentas (¿la fuente de cuota no responde?)."
+            msg = f"{none_head} y no tengo datos de cuota recientes de las otras cuentas (¿la fuente de cuota no responde?)."
         else:
             kind = "noroom"
             agains = [usable_again_at(quota.get(t), at) for t in fresh_tags]
             agains = [a for a in agains if a]
             first = min(agains) if agains else None
-            msg = (f"{current} sin cuota ({reason}) y ninguna otra cuenta tiene margen: "
-                   + ", ".join(describe(t, quota, at) for t in ACCOUNTS)
+            msg = ((f"{current} está en pausa pero ninguna otra cuenta sin pausa tiene margen, así que sigo en ella: "
+                    if paused_now else f"{current} sin cuota ({reason}) y ninguna otra cuenta tiene margen: ")
+                   + ", ".join(describe(t, quota, at) for t in ACCOUNTS if t == current or t not in paused)
                    + (f". La primera con margen, a las {first.astimezone():%H:%M}." if first else "."))
         # One notice per situation: reset times rounded to the minute (they carry
         # sub-second noise that changed on every read, audit of release 1).
@@ -944,7 +1066,9 @@ def tick(dry_run: bool, assume_exhausted: bool) -> int:
     # The account just left is skipped until its window resets (no flapping onto it on
     # stale numbers).
     no_up = {t: u for t, u in (state.get("no_upgrade") or {}).items() if (parse_time(u) or at) > at}
-    if not upgrade:
+    # Leaving a paused default that also hit its limit still skips it until its reset, so a
+    # resume does not bounce straight back onto it (audit of 115).
+    if not upgrade and (not paused_now or errors):
         named = [e["reset"] for e in errors if e["reset"]]
         until = max(named) if named else (usable_again_at(quota.get(current), at) or at + SPENT_FALLBACK)
         spent[current] = until.isoformat()
@@ -963,7 +1087,8 @@ def tick(dry_run: bool, assume_exhausted: bool) -> int:
     # status changes when a turn ends, not when the owner types, so a draft could be lost).
     # Down, an idle tab left on the spent account fails its next message on the limit,
     # and the next tick moves it with "continúa".
-    moved = move_safe_tabs("safe-quiet")
+    # A paused account is emptied at once, busy tabs too (L-280).
+    moved = drain_tabs(current) if paused_now else move_safe_tabs("safe-quiet")
     state.update(last_switch_at=at.isoformat(), last_attempt_at=at.isoformat(), last_from=current, last_to=target, last_reason=reason,
                  spent=spent, seen=target, seen_at=now().isoformat(), last_kind="up" if upgrade else "down",
                  no_upgrade=no_up)
@@ -977,6 +1102,7 @@ def tick(dry_run: bool, assume_exhausted: bool) -> int:
             state[k].pop(f"{target}:up", None)
     save_state(state)
     head = (f"Paso de {current} a {target}: {reason}" if upgrade
+            else f"Salgo de {current}, en pausa" if paused_now
             else f"{current} se quedó sin cuota ({reason})")
     summary = move_summary(moved)
     log(f"switched {plan}; {detail}; tabs: {' | '.join(moved.splitlines())[:8000]}")
@@ -1010,6 +1136,18 @@ def tick(dry_run: bool, assume_exhausted: bool) -> int:
     return 0
 
 
+def drain_paused_only() -> int:
+    """The pause part of a tick, for when the automatic switch is disabled: the Cursor tabs
+    of every paused account but the default one are moved to the default."""
+    current = current_account()
+    paused = paused_tags()
+    state = load_state()
+    # Not into a spent default, as in the tick (audit of 113), nor into a paused one (115).
+    if paused - {current} and current not in paused and not default_spent(state, current, now()):
+        drain_paused(state, current, paused)
+    return 0
+
+
 # ---- Status, install -------------------------------------------------------------------
 
 def status() -> int:
@@ -1031,6 +1169,10 @@ def status() -> int:
         print(f" {mark} {describe(tag, quota, at)}  {flag}  score {'?' if sc is None else f'{sc:.1f}'}"
               f" (x{priority_weight(tag):.2f})")
     print(f"limit errors now on {current}: {len(fresh_limit_errors(current, at))}")
+    paused = sorted(paused_tags())
+    if paused:
+        print(f"paused (never chosen, their Cursor tabs moved every tick): {', '.join(paused)}"
+              + (f"; ⚠️ {current} is the default and paused: the next tick leaves it" if current in paused else ""))
     print(f"priority: {' > '.join(ORDER)} (a bonus of {PRIORITY_BIAS:.0%} per place; weekly room per day"
           f" until its reset decides, a move needs {REBALANCE_RATIO:g}x the current score)")
     if ORDER_UNKNOWN:
@@ -1156,7 +1298,15 @@ def main() -> int:
         print("automatic account switch enabled" + ("" if was_off else " (it already was)"))
         return 0
     if OFF.exists() and not args.dry_run:
-        return 0
+        if no_accounts:
+            return 0
+        # Disabled: no switching, but a paused account is still emptied (L-280).
+        with LOCK.open("a") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return 0
+            return drain_paused_only()
     if no_accounts:
         # Under launchd stdout is the log: one line an hour there, not one a minute.
         if args.dry_run or sys.stdout.isatty():

@@ -425,3 +425,151 @@ test("mergeTimeline adds the agents' bins to the river by start time", () => {
   assert.deepEqual(base[0], { t: 10, usd: 1, tokens: 100, calls: 2 });  // inputs untouched
   assert.deepEqual(F.mergeTimeline(null, []), []);
 });
+
+test("frame governor: every frame while busy, calm rate at rest, low rate unfocused, none hidden (L-288)", () => {
+  assert.equal(F.frameGap({ busy: true, focused: true, hidden: false }), 0);
+  assert.equal(F.frameGap({ busy: true, focused: false, hidden: false }), 0);  // events stay smooth on a second screen
+  assert.equal(F.frameGap({ busy: false, focused: true, hidden: false }), 1000 / F.CALM_FPS);
+  assert.equal(F.frameGap({ busy: false, focused: false, hidden: false }), 1000 / F.BLUR_FPS);
+  assert.equal(F.frameGap({ busy: true, focused: true, hidden: true }), Infinity);
+  assert.ok(F.BLUR_FPS > 0 && F.BLUR_FPS < F.CALM_FPS);  // unfocused stays alive, slower
+  // L-289: at 15 fps the ECG sweep and the river visibly stepped; 30 keeps them smooth.
+  assert.ok(F.CALM_FPS >= 30);
+});
+
+test("slow frames are simulated in slices of at most the step size (L-288)", () => {
+  assert.deepEqual(F.slices(16, 50), [16]);
+  assert.deepEqual(F.slices(125, 50), [50, 50, 25]);
+  assert.deepEqual(F.slices(100, 50), [50, 50]);
+  assert.deepEqual(F.slices(0, 50), [0]);
+  assert.equal(F.slices(60000, 50).reduce((a, b) => a + b, 0), 1000);  // a tab coming back does not replay minutes
+});
+
+// ----- Days and stretches (L-302)
+const D = (y, m, d, h) => new Date(y, m - 1, d, h || 0).getTime();
+
+test("day spans cover whole local days in either order, across a DST change (L-302)", () => {
+  assert.deepEqual(F.daySpan(D(2026, 11, 24, 15), D(2026, 11, 24, 9)), { from: D(2026, 11, 24), to: D(2026, 11, 25) });
+  assert.deepEqual(F.daySpan(D(2026, 11, 27, 1), D(2026, 11, 24, 23)), { from: D(2026, 11, 24), to: D(2026, 11, 28) });
+  // Europe's clocks go back on 25 Oct 2026: the day is 25 hours long, still one day.
+  const s = F.daySpan(D(2026, 10, 25, 12), D(2026, 10, 25, 12));
+  assert.equal(s.to, D(2026, 10, 26));
+  assert.equal(F.dayCount(s.from, s.to), 1);
+});
+
+test("named stretches: yesterday, weeks from Monday, months (L-302)", () => {
+  const now = D(2026, 11, 29, 8);  // a Sunday
+  assert.deepEqual(F.presetDays("yesterday", now), { from: D(2026, 11, 28), to: D(2026, 11, 29) });
+  assert.deepEqual(F.presetDays("week", now), { from: D(2026, 11, 23), to: D(2026, 11, 30) });
+  assert.deepEqual(F.presetDays("lastweek", now), { from: D(2026, 11, 16), to: D(2026, 11, 23) });
+  assert.deepEqual(F.presetDays("month", now), { from: D(2026, 11, 1), to: D(2026, 11, 30) });
+  assert.deepEqual(F.presetDays("lastmonth", now), { from: D(2026, 10, 1), to: D(2026, 11, 1) });
+  // January's last month is December of the year before.
+  assert.deepEqual(F.presetDays("lastmonth", D(2027, 1, 5)), { from: D(2026, 12, 1), to: D(2027, 1, 1) });
+  // Monday: the week starts today.
+  assert.deepEqual(F.presetDays("week", D(2026, 11, 23, 10)), { from: D(2026, 11, 23), to: D(2026, 11, 24) });
+  assert.equal(F.presetDays("nope", now), null);
+});
+
+test("stepping moves whole days by whole days, other stretches by their length (L-302)", () => {
+  assert.deepEqual(F.stepRange(D(2026, 11, 24), D(2026, 11, 25), -1), { from: D(2026, 11, 23), to: D(2026, 11, 24) });
+  assert.deepEqual(F.stepRange(D(2026, 11, 16), D(2026, 11, 23), 1), { from: D(2026, 11, 23), to: D(2026, 11, 30) });
+  // Across the DST change the ends stay on midnight.
+  assert.deepEqual(F.stepRange(D(2026, 10, 26), D(2026, 10, 27), -1), { from: D(2026, 10, 25), to: D(2026, 10, 26) });
+  assert.deepEqual(F.stepRange(D(2026, 11, 24, 10), D(2026, 11, 24, 12), -1), { from: D(2026, 11, 24, 8), to: D(2026, 11, 24, 10) });
+  // From a standard range: the same number of whole days before today.
+  const now = D(2026, 11, 29, 8);
+  assert.deepEqual(F.presetBack("hoy", now), { from: D(2026, 11, 28), to: D(2026, 11, 29) });
+  assert.deepEqual(F.presetBack("24h", now), { from: D(2026, 11, 28), to: D(2026, 11, 29) });
+  assert.deepEqual(F.presetBack("7d", now), { from: D(2026, 11, 22), to: D(2026, 11, 29) });
+  assert.equal(F.presetBack("todo", now), null);
+});
+
+test("whole-day stretches read as days, others give null (L-302)", inLang("es", () => {
+  const now = D(2026, 11, 29, 8);
+  assert.equal(F.dayLabel(D(2026, 11, 24), D(2026, 11, 25), now), "mar 24 nov");
+  assert.equal(F.dayLabel(D(2026, 11, 24), D(2026, 11, 28), now), "24 – 27 nov");
+  assert.equal(F.dayLabel(D(2026, 10, 28), D(2026, 11, 4), now), "28 oct – 3 nov");
+  assert.equal(F.dayLabel(D(2025, 12, 29), D(2026, 1, 3), now), "29 dic 2025 – 2 ene 2026");  // over 300 days ago: years shown
+  assert.equal(F.dayLabel(D(2026, 11, 24, 10), D(2026, 11, 25), now), null);
+  assert.equal(F.dayLabel(D(2026, 11, 25), D(2026, 11, 25), now), null);
+}));
+
+test("day totals add every source and a stretch sums its days (L-302)", () => {
+  const by = F.sumDays([
+    [{ t: D(2026, 11, 24), usd: 2, tokens: 10 }, { t: D(2026, 11, 25), usd: 1, tokens: 5 }],
+    [{ t: D(2026, 11, 24), usd: 0.5, tokens: 0 }],
+    null
+  ]);
+  assert.equal(by[D(2026, 11, 24)].usd, 2.5);
+  assert.deepEqual(F.spanTotal(by, D(2026, 11, 23), D(2026, 11, 26)), { usd: 3.5, tokens: 15, days: 2 });
+  assert.deepEqual(F.spanTotal(by, D(2026, 11, 26), D(2026, 11, 27)), { usd: 0, tokens: 0, days: 0 });
+});
+
+test("months step by calendar months, this month so far too (audit of 133)", () => {
+  const now = D(2026, 11, 29, 8);
+  assert.deepEqual(F.stepRange(D(2026, 11, 1), D(2026, 11, 30), -1, now), { from: D(2026, 10, 1), to: D(2026, 11, 1) });
+  assert.deepEqual(F.stepRange(D(2026, 10, 1), D(2026, 11, 1), -1, now), { from: D(2026, 9, 1), to: D(2026, 10, 1) });
+  assert.deepEqual(F.stepRange(D(2026, 1, 1), D(2026, 2, 1), -1, now), { from: D(2025, 12, 1), to: D(2026, 1, 1) });
+  assert.deepEqual(F.stepRange(D(2026, 9, 1), D(2026, 11, 1), 1, now), { from: D(2026, 11, 1), to: D(2027, 1, 1) });
+  // A stretch that only starts on a 1st is days, not a month.
+  assert.deepEqual(F.stepRange(D(2026, 11, 1), D(2026, 11, 8), -1, now), { from: D(2026, 10, 25), to: D(2026, 11, 1) });
+});
+
+test("arrows keep the stretch's length and never pass now (audits of 133 and 134)", () => {
+  const now = D(2026, 11, 29, 8);
+  // 20-26 Nov forward: the last seven days up to today, and back again to 16-22.
+  const fwd = F.stepPast(D(2026, 11, 20), D(2026, 11, 27), 1, now);
+  assert.deepEqual(fwd, { from: D(2026, 11, 23), to: D(2026, 11, 30) });
+  assert.deepEqual(F.stepPast(fwd.from, fwd.to, -1, now), { from: D(2026, 11, 16), to: D(2026, 11, 23) });
+  assert.equal(F.stepPast(fwd.from, fwd.to, 1, now), null);  // already up to today
+  assert.equal(F.stepPast(D(2026, 11, 29), D(2026, 11, 30), 1, now), null);
+  assert.deepEqual(F.stepPast(D(2026, 11, 27), D(2026, 11, 28), 1, now), { from: D(2026, 11, 28), to: D(2026, 11, 29) });
+  // A month forward into this one is this month so far; this month has no forward.
+  assert.deepEqual(F.stepPast(D(2026, 10, 1), D(2026, 11, 1), 1, now), { from: D(2026, 11, 1), to: D(2026, 11, 30) });
+  assert.equal(F.stepPast(D(2026, 11, 1), D(2026, 11, 30), 1, now), null);
+  // Past midnight "this month so far" still steps back by a month.
+  assert.deepEqual(F.stepPast(D(2026, 11, 1), D(2026, 11, 30), -1, D(2026, 11, 30, 1)), { from: D(2026, 10, 1), to: D(2026, 11, 1) });
+  // Two months forward end with this month so far and stay two months (audit of 135).
+  const two = F.stepPast(D(2026, 9, 1), D(2026, 11, 1), 1, now);
+  assert.deepEqual(two, { from: D(2026, 10, 1), to: D(2026, 11, 30) });
+  assert.deepEqual(F.stepPast(two.from, two.to, -1, now), { from: D(2026, 8, 1), to: D(2026, 10, 1) });
+  // Months so far ending today at 00:00 step forward to end tomorrow (audit of 136).
+  assert.deepEqual(F.stepPast(D(2026, 10, 1), D(2026, 11, 29), 1, now), { from: D(2026, 10, 1), to: D(2026, 11, 30) });
+  const after = D(2026, 11, 30, 1);
+  assert.deepEqual(F.stepPast(D(2026, 11, 1), D(2026, 11, 30), 1, after), { from: D(2026, 11, 1), to: D(2026, 12, 1) });
+  assert.deepEqual(F.stepPast(D(2026, 10, 1), D(2026, 11, 30), 1, after), { from: D(2026, 10, 1), to: D(2026, 12, 1) });
+  assert.equal(F.stepPast(D(2026, 11, 1), D(2026, 12, 1), 1, after), null);
+  // Future days from a 1st are days, not this month so far (five days, ending today).
+  assert.deepEqual(F.stepPast(D(2026, 12, 1), D(2026, 12, 6), -1, now), { from: D(2026, 11, 25), to: D(2026, 11, 30) });
+  // A dragged hour ending at the last full hour has no forward step of seconds.
+  const n2 = D(2026, 11, 29, 8) + 30000;
+  assert.equal(F.stepPast(D(2026, 11, 29, 7), D(2026, 11, 29, 8), 1, n2), null);
+  assert.deepEqual(F.stepPast(D(2026, 11, 29, 5), D(2026, 11, 29, 6), 1, n2), { from: D(2026, 11, 29, 6), to: D(2026, 11, 29, 7) });
+  // Half an hour past the last step: it ends now and keeps its hour.
+  assert.deepEqual(F.stepPast(D(2026, 11, 29, 6) + 1800000, D(2026, 11, 29, 7) + 1800000, 1, n2), { from: n2 - 3600000, to: n2 });
+});
+
+test("day starts stay day starts where clocks jump at midnight (audit of 137)", () => {
+  const old = process.env.TZ;
+  process.env.TZ = "America/Santiago";  // 6 Sep 2026: 00:00 does not exist, the day starts at 01:00
+  try {
+    const now = new Date(2026, 8, 5, 12).getTime();
+    const s = F.stepPast(new Date(2026, 7, 29).getTime(), new Date(2026, 8, 5).getTime(), 1, now);
+    assert.equal(new Date(s.from).getHours(), 0);
+    assert.ok(F.isMidnight(s.from) && F.isMidnight(s.to));
+    assert.equal(F.dayCount(s.from, s.to), 7);
+    const p = F.presetBack("7d", new Date(2026, 8, 6, 12).getTime());
+    assert.ok(F.isMidnight(p.from) && F.isMidnight(p.to) && F.dayLabel(p.from, p.to) !== null);
+    // Months too (Paraguay's 1 Oct 2023 started at 01:00, the same rule).
+    process.env.TZ = "America/Asuncion";
+    const o1 = new Date(2023, 9, 1).getTime(), n1 = new Date(2023, 10, 1).getTime();
+    assert.deepEqual(F.monthSpan(o1, n1, n1 + 86400000 * 20), { from: o1, months: 1 });
+    const back = F.stepPast(n1, new Date(2023, 11, 1).getTime(), -1, new Date(2024, 0, 10).getTime());
+    assert.deepEqual(back, { from: o1, to: n1 });
+    process.env.TZ = "America/Santiago";
+    // Stepping across that day keeps every end on a day start.
+    let a = { from: new Date(2026, 8, 6).getTime(), to: new Date(2026, 8, 7).getTime() };
+    for (let i = 0; i < 3; i++) { a = F.stepPast(a.from, a.to, -1, now + 86400000 * 5); assert.ok(F.isMidnight(a.from) && F.isMidnight(a.to)); }
+  } finally { if (old === undefined) delete process.env.TZ; else process.env.TZ = old; }
+});

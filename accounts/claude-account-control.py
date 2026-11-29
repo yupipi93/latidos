@@ -5,6 +5,20 @@
   claude-account-control.py activate <tag>       # switch the default like claude-<tag>, then move idle Cursor tabs
   claude-account-control.py order lt,mt,na       # save the priority the auto switch weighs
   claude-account-control.py open-web [tag]       # claude.ai in the account's Chrome profile (default: active)
+  claude-account-control.py pause <tag>          # never choose it again until resumed (L-280)
+  claude-account-control.py resume <tag>         # make it eligible again
+  claude-account-control.py drain <tag>          # move its Cursor tabs off it now, busy ones too
+                                                 # (refused into a paused, spent or paying default,
+                                                 # or when resumed or switched by hand meanwhile)
+
+`pause` writes the paused set (claude-paused.json next to the order file, see
+accounts_config.read_paused): the auto switch, the headless fallback, the quota wake-up
+and the warm-up skip a paused account, and every auto switch tick moves its Cursor tabs
+to the default account, busy or waiting ones too. At least one account stays unpaused.
+`drain` does that move at once, under the same run lock and status file as `activate`
+(kind "drain"); on the default account it first switches to the best unpaused one, and
+then only when that account is paused. Terminal chats cannot be moved: `state` counts
+them per account. `activate` on a paused account resumes it (a click on it is a choice).
 
 `activate` does the steps of a shell switch command without a terminal (login
 check, Cursor's setting, shared pool, T3 Code, ~/.claude-active last), under the auto
@@ -102,6 +116,8 @@ def state() -> int:
     current = cas.current_account()
     st = cas.load_state()
     skip = cas.upgrade_skip(st)
+    paused = {t: v for t, v in cas.accounts_config.read_paused().items() if t in cas.ACCOUNTS}
+    counts = live_counts_all(cas.ORDER)  # one ps call for every account (audit of 113)
     accounts = []
     for tag in cas.ORDER:
         rep = quota.get(tag)
@@ -122,8 +138,11 @@ def state() -> int:
             "spent": bool(cas.spent_windows(rep, at)),
             "paying": cas.paying(rep, at),
             "skipped_until": skip.get(tag) if (cas.parse_time(skip.get(tag)) or at) > at else None,
+            "paused": tag in paused,
+            "paused_at": paused.get(tag),
+            **counts.get(tag, {"cursor_tabs": None, "other_sessions": None}),
         })
-    best = cas.ranked(quota, at, [a["tag"] for a in accounts if a["usable"]])
+    best = cas.ranked(quota, at, [a["tag"] for a in accounts if a["usable"] and not a["paused"]])
     return out({
         "active": current,
         "order": list(cas.ORDER),
@@ -145,9 +164,184 @@ def state() -> int:
     })
 
 
+def live_counts_all(tags) -> dict:
+    """Live sessions per account: Cursor tabs (movable) and the others (terminal, VS Code,
+    which only their owner can close). One ps call for all of them; both counts None for an
+    account whose sessions could not be read or when ps failed (unknown, never 0: audit of
+    113)."""
+    unknown = {"cursor_tabs": None, "other_sessions": None}
+    live: dict[str, list] = {}
+    for tag in tags:
+        try:
+            live[tag] = cas.live_sessions(tag)
+        except OSError:
+            live[tag] = None
+    vscode = [x["pid"] for rows in live.values() if rows for x in rows if x.get("entrypoint") == "claude-vscode"]
+    cursor = cas.cursor_pids(vscode)
+    res = {}
+    for tag, rows in live.items():
+        if rows is None or (cursor is None and any(x.get("entrypoint") == "claude-vscode" for x in rows)):
+            res[tag] = dict(unknown)
+            continue
+        tabs = sum(1 for x in rows if x.get("entrypoint") == "claude-vscode" and x["pid"] in (cursor or set()))
+        res[tag] = {"cursor_tabs": tabs, "other_sessions": len(rows) - tabs}
+    return res
+
+
+def live_counts(tag: str) -> dict:
+    return live_counts_all([tag])[tag]
+
+
+class LastAccount(Exception):
+    pass
+
+
+def set_paused(tag: str, on: bool) -> dict:
+    """Pause or resume under the paused file's lock; pausing the last unpaused account
+    raises LastAccount, decided under the same lock (audit of 112)."""
+    def mutate(paused: dict) -> dict:
+        if on and tag not in paused and not [t for t in cas.ACCOUNTS if t != tag and t not in paused]:
+            raise LastAccount(tag)
+        if on:
+            paused.setdefault(tag, cas.now().isoformat())
+        else:
+            paused.pop(tag, None)
+        return dict(paused)
+    return cas.accounts_config.update_paused(mutate)
+
+
+def pause(tag: str) -> int:
+    if tag not in cas.ACCOUNTS:
+        return out({"ok": False, "error": "unknown_account", "tag": tag}, 2)
+    try:
+        paused = set_paused(tag, True)
+    except LastAccount:
+        return out({"ok": False, "error": "last_account", "tag": tag}, 1)
+    cas.log(f"{tag} paused from the control")
+    return out({"ok": True, "tag": tag, "paused": sorted(t for t in paused if t in cas.ACCOUNTS),
+                "active": cas.current_account() == tag, **live_counts(tag)})
+
+
+def resume(tag: str) -> int:
+    if tag not in cas.ACCOUNTS:
+        return out({"ok": False, "error": "unknown_account", "tag": tag}, 2)
+    paused = set_paused(tag, False)
+    cas.log(f"{tag} resumed from the control")
+    return out({"ok": True, "tag": tag, "paused": sorted(t for t in paused if t in cas.ACCOUNTS)})
+
+
+def drain(tag: str) -> int:
+    if tag not in cas.ACCOUNTS:
+        return out({"ok": False, "error": "unknown_account", "tag": tag}, 2)
+    cas.STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with RUN_LOCK.open("a") as run_fh:
+        try:
+            fcntl.flock(run_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return out({"ok": False, "error": "busy", "tag": tag}, 1)
+        started = cas.now().isoformat()
+        write_activation({"tag": tag, "kind": "drain", "phase": "waiting", "started_at": started})
+        try:
+            return _drain(tag, started)
+        except Exception as exc:
+            res = {"tag": tag, "kind": "drain", "phase": "done", "ok": False, "error": "crashed",
+                   "detail": repr(exc)[-300:], "started_at": started, "finished_at": cas.now().isoformat()}
+            write_activation(res)
+            return out(res, 1)
+
+
+def _drain(tag: str, started: str) -> int:
+    def done(res: dict, code: int) -> int:
+        res = dict({"tag": tag, "kind": "drain", "phase": "done", "started_at": started,
+                    "finished_at": cas.now().isoformat()}, **res)
+        write_activation(res)
+        return out(res, code)
+
+    with cas.LOCK.open("a") as fh:
+        deadline = time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    return done({"ok": False, "error": "busy"}, 1)
+                time.sleep(1)
+        current = cas.current_account()
+        target = current
+        detail = ""
+        if current == tag:
+            # Leaving the default is what pausing it means; a drain alone never moves the
+            # default (the menu offers it only on another account).
+            if tag not in cas.paused_tags():
+                return done({"ok": False, "error": "active_not_paused"}, 1)
+            at = cas.now()
+            st = cas.load_state()
+            # A forced read first: cached numbers can say "no room" when there is (audit of 112).
+            quota = {**cas.read_cache(), **cas.read_fresh()}
+            if cas.current_account() != current:
+                # Switched by hand during the read (up to 40 s): never overwrite that choice,
+                # as the tick does (release 38, audit of 115).
+                return done({"ok": False, "error": "changed_by_hand"}, 1)
+            if tag not in cas.paused_tags():
+                # Resumed during the read: stay on it (audit of 116).
+                return done({"ok": False, "error": "resumed"}, 1)
+            target = cas.pick(quota, current, at, {**(st.get("failed") or {}), **(st.get("spent") or {})},
+                              free_only=True)
+            if not target:
+                return done({"ok": False, "error": "no_target"}, 1)
+            write_activation({"tag": tag, "kind": "drain", "phase": "switching", "to": target, "started_at": started})
+            ok, detail = cas.switch_to(target)
+            if not ok:
+                cas.log(f"pause: switch {current} -> {target} FAILED: {detail}")
+                return done({"ok": False, "error": "switch_failed", "to": target, "detail": detail[-300:]}, 1)
+            # Recorded as an automatic switch: the rebalance keeps working afterwards, as
+            # after a switch on a spent account.
+            st = cas.load_state()
+            errors = cas.fresh_limit_errors(current, at)
+            if errors:
+                # Left on its limit too: skipped until the reset, so a resume does not bounce
+                # straight back onto it (as the tick, audit of 116).
+                named = [e["reset"] for e in errors if e.get("reset")]
+                until = max(named) if named else (cas.usable_again_at(quota.get(current), at) or at + cas.SPENT_FALLBACK)
+                st["spent"] = {**(st.get("spent") or {}), current: until.isoformat()}
+            st.update(last_switch_at=at.isoformat(), last_attempt_at=at.isoformat(), last_from=current,
+                      last_to=target, last_reason="cuenta en pausa", last_kind="down", seen=target,
+                      seen_at=cas.now().isoformat())
+            for k in ("manual_at", "manual_left_spent", "manual_from", "no_target"):
+                st.pop(k, None)
+            cas.save_state(st)
+            cas.log(f"pause: switched {current} -> {target} from the control; {detail}")
+        elif current in cas.paused_tags():
+            # Never into a paused default (audit of 115): it stays only because nothing else
+            # had room or the switch is off.
+            return done({"ok": False, "error": "default_paused", "to": current}, 1)
+        elif cas.default_spent(cas.load_state(), current, cas.now()):
+            # Never into a default that is spent or billing extra usage: the moved chats would
+            # stop on its limit (audit of 113). A paused account is emptied by the tick once
+            # the default has room again.
+            return done({"ok": False, "error": "default_spent", "to": current}, 1)
+        write_activation({"tag": tag, "kind": "drain", "phase": "moving", "to": target, "started_at": started})
+        moved = cas.drain_tabs(tag)
+        st = cas.load_state()
+        st["seen_at"] = cas.now().isoformat()
+        cas.save_state(st)
+        cas.log(f"drain {tag} -> {target} from the control: {' | '.join(moved.splitlines())[:8000]}")
+    summary = cas.move_summary(moved)
+    counts: dict[str, int] = {}
+    for e in summary or []:
+        counts[e.get("outcome") or "?"] = counts.get(e.get("outcome") or "?", 0) + 1
+    # Cut tabs that did not carry on by themselves: the page says to type continúa in them.
+    stuck = [str(e.get("name") or "")[:40] for e in summary or [] if e.get("cut") and e.get("outcome") in cas.STUCK]
+    return done({"ok": True, "to": target, "from": current, "detail": detail[-300:], "tabs": counts, "stuck": stuck,
+                 "move_finished": summary is not None, **live_counts(tag)}, 0)
+
+
 def activate(tag: str) -> int:
     if tag not in cas.ACCOUNTS:
         return out({"ok": False, "error": "unknown_account", "tag": tag}, 2)
+    # The pause the click meant to lift: one made while this run goes on is kept (audit of 113).
+    clicked_pause = cas.accounts_config.read_paused().get(tag)
     cas.STATE_DIR.mkdir(parents=True, exist_ok=True)
     # One activation at a time, decided atomically: the run lock is held for the whole run,
     # so a second one is refused at once and never overwrites the first one's progress
@@ -160,7 +354,7 @@ def activate(tag: str) -> int:
         started = cas.now().isoformat()
         write_activation({"tag": tag, "phase": "waiting", "started_at": started})
         try:
-            return _activate(tag, started)
+            return _activate(tag, started, clicked_pause)
         except Exception as exc:  # the status file must never stay "switching" for ever
             res = {"tag": tag, "phase": "done", "ok": False, "error": "crashed", "detail": repr(exc)[-300:],
                    "started_at": started, "finished_at": cas.now().isoformat()}
@@ -168,7 +362,7 @@ def activate(tag: str) -> int:
             return out(res, 1)
 
 
-def _activate(tag: str, started: str) -> int:
+def _activate(tag: str, started: str, clicked_pause: str | None = None) -> int:
     cas.STATE_DIR.mkdir(parents=True, exist_ok=True)
     with cas.LOCK.open("a") as fh:
         deadline = time.monotonic() + LOCK_WAIT
@@ -196,6 +390,18 @@ def _activate(tag: str, started: str) -> int:
             write_activation(res)
             cas.log(f"manual switch {previous} -> {tag} from the control FAILED: {detail}")
             return out(res, 1)
+        if clicked_pause is not None:
+            # Activating a paused account is a choice to use it: resumed once the switch
+            # worked, still under the auto switch lock, so the next tick does not leave it
+            # again and a refused or failed activation leaves the pause as it was (audit
+            # of 112). Only the pause the click saw: a new one made meanwhile stays (113).
+            def lift(paused: dict) -> bool:
+                if paused.get(tag) == clicked_pause:
+                    paused.pop(tag)
+                    return True
+                return False
+            if cas.accounts_config.update_paused(lift):
+                cas.log(f"{tag} resumed by activating it from the control")
         st = cas.load_state()
         left = st.get("seen") or previous
         # Also when the account clicked is already the default: a click on it is a choice
@@ -205,6 +411,9 @@ def _activate(tag: str, started: str) -> int:
         # the default was already changed in a terminal and no tick saw it yet (audit of
         # 46): the account left is the one the tick last saw.
         cas.record_manual(st, left, tag, cas.now())
+        # A "no account with room" left by the previous default does not hold for this one
+        # (audit of 117: a drain into it was refused as spent until the next tick).
+        st.pop("no_target", None)
         cas.save_state(st)
         cas.log(f"manual switch {previous} -> {tag} from the control; {detail}")
         write_activation({"tag": tag, "phase": "moving", "from": previous, "started_at": started})
@@ -271,6 +480,8 @@ def main(argv: list[str]) -> int:
         return activate(argv[1])
     if len(argv) == 2 and argv[0] == "order":
         return order(argv[1])
+    if len(argv) == 2 and argv[0] in ("pause", "resume", "drain"):
+        return {"pause": pause, "resume": resume, "drain": drain}[argv[0]](argv[1])
     if 1 <= len(argv) <= 2 and argv[0] == "open-web":
         return open_web(argv[1] if len(argv) == 2 else None)
     print(__doc__, file=sys.stderr)

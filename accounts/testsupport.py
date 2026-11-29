@@ -8,4 +8,10 @@ os.environ["LATIDOS_CLAUDE_ACCOUNTS"] = str(HERE / "testdata" / "claude-accounts
 os.environ.pop("CLAUDE_AUTO_SWITCH_ORDER", None)
 os.environ.pop("CLAUDE_FALLBACK_ORDER", None)
 os.environ.pop("CLAUDE_FALLBACK_ACCOUNT", None)
-os.environ.pop("CLAUDE_ACCOUNTS_ORDER_FILE", None)
+# Never the owner's saved priority either (audit of 113: popping the variable let the tools
+# read ~/.config/latidos/claude-order.json): a file that does not exist.
+import tempfile as _tempfile0
+os.environ["CLAUDE_ACCOUNTS_ORDER_FILE"] = os.path.join(_tempfile0.mkdtemp(prefix="order-test-"), "claude-order.json")
+# Never the owner's paused set (L-280): a file that does not exist pauses nothing.
+import tempfile as _tempfile
+os.environ["CLAUDE_ACCOUNTS_PAUSED_FILE"] = os.path.join(_tempfile.mkdtemp(prefix="paused-test-"), "claude-paused.json")

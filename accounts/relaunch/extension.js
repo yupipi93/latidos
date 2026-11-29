@@ -14,6 +14,11 @@
 //                                       "ops": [{"session", "titles": [...]}]}
 //                                      (an op with "action": "open" only opens the session: self-test)
 //   <root>/responses/<id>.json         {"id", "pid", "results": [{"session", "result", ...}]}
+//
+// Focus a session's tab from outside (another app): open
+//   <uri_scheme>://<extension_id>/focus?session=<id>&windowId=<window_id>
+// with those values from this window's heartbeat. Cursor routes a URI carrying windowId to
+// that window and brings it to the front; the handler then reveals the session's tab.
 // <root> is ~/.local/state/cursor-claude-relaunch unless CLAUDE_RELAUNCH_DIR is set.
 
 const vscode = require("vscode");
@@ -73,6 +78,42 @@ const COMPANION_VERSION = (() => {
 	}
 })();
 
+// Cursor's id of this window. An app URI made by asExternalUri carries it as `windowId`;
+// there is no direct API for it.
+let WINDOW_ID = null;
+let EXTENSION_ID = null;
+async function learnWindowId(extensionId) {
+	EXTENSION_ID = extensionId;
+	try {
+		const uri = await vscode.env.asExternalUri(vscode.Uri.parse(`${vscode.env.uriScheme}://${extensionId}/`));
+		const id = new URLSearchParams(uri.query).get("windowId");
+		if (id && /^\d+$/.test(id)) WINDOW_ID = Number(id);
+	} catch (err) {
+		log(`window id unknown: ${err}`);
+	}
+}
+
+const SESSION_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// <scheme>://<id>/focus?session=<uuid>: show that Claude session's tab and give its editor
+// group the focus. Cursor already brought the window to the front (windowId in the URI).
+async function focusSession(session) {
+	const found = await findSessionTab({ session, titles: [] });
+	if (found.hit) await focusColumn(found.hit.group.viewColumn);
+	log(`focus: ${session} ${found.how}`);
+}
+
+function handleUri(uri) {
+	if (uri.path !== "/focus") return;
+	const session = new URLSearchParams(uri.query).get("session") || "";
+	if (!SESSION_RE.test(session)) {
+		log(`focus: bad session ${JSON.stringify(session)}`);
+		return;
+	}
+	// One at a time with the relaunch requests: both move tabs around.
+	busy = busy.then(() => focusSession(session)).catch((err) => log(`focus: ${session} failed: ${err}`));
+}
+
 function heartbeat() {
 	try {
 		const claude = vscode.extensions.getExtension("anthropic.claude-code");
@@ -84,6 +125,10 @@ function heartbeat() {
 			// The version this window actually runs: an install only takes effect after a
 			// reload, and the script warns when the two differ.
 			companion: COMPANION_VERSION,
+			// For the focus URI (see the header): null until asExternalUri answered.
+			window_id: WINDOW_ID,
+			extension_id: EXTENSION_ID,
+			uri_scheme: vscode.env.uriScheme,
 			claude_tabs: claudeTabs().map((t) => t.tab.label),
 			groups: vscode.window.tabGroups.all.map((g) => ({
 				column: g.viewColumn,
@@ -305,6 +350,8 @@ function scan() {
 
 function activate(context) {
 	output = vscode.window.createOutputChannel("Claude tab relaunch");
+	context.subscriptions.push(vscode.window.registerUriHandler({ handleUri }));
+	learnWindowId(context.extension.id).then(heartbeat);
 	fs.mkdirSync(INBOX, { recursive: true });
 	fs.mkdirSync(OUTBOX, { recursive: true });
 	heartbeat();

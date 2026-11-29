@@ -355,17 +355,47 @@ def resume_command(tag: str, session: str, cwd: str | None) -> str:
     return f"cd {shlex.quote(cwd)} && {cmd}" if cwd else cmd
 
 
-def account_uuids() -> dict[str, str]:
-    """accountUuid -> tag, from each account's own `.claude.json` (no secret is read)."""
-    out = {}
+def _owner_key(uuid, org) -> str | None:
+    """"<accountUuid>/<organizationUuid>", or the bare id without an organisation (L-296:
+    one user in two organisations is two accounts with one accountUuid)."""
+    if not isinstance(uuid, str) or not uuid:
+        return None
+    return f"{uuid}/{org}" if isinstance(org, str) and org else uuid
+
+
+def account_uuids() -> dict[str, str | None]:
+    """Owner key -> tag, from each account's own `.claude.json` (no secret is read), by
+    the same rule as Latidos' `bare_rule` (a copy; test_latidos checks they agree): full
+    keys (a key two logins share is nobody's); a bare accountUuid for the one login whose
+    file names no organisation, else for the only login of that account, else for nobody;
+    a "<uuid>/" marker (None) when every login of that account names its organisation, so
+    a limit in another organisation is nobody's (audits of 127-131)."""
+    by_bare: dict[str, list[tuple[str, str]]] = {}
     for a in CFG.accounts:
         path = (HOME / ".claude.json") if a.default else (a.dir / ".claude.json")
         try:
-            uuid = (json.loads(path.read_text()).get("oauthAccount") or {}).get("accountUuid")
+            oa = json.loads(path.read_text()).get("oauthAccount") or {}
+            key = _owner_key(oa.get("accountUuid"), oa.get("organizationUuid"))
         except (OSError, ValueError, AttributeError):
             continue
-        if uuid:
-            out[str(uuid)] = a.tag
+        if key:
+            by_bare.setdefault(key.split("/", 1)[0], []).append((a.tag, key))
+    out: dict[str, str | None] = {}
+    for bare, items in by_bare.items():
+        full: dict[str, set] = {}
+        for tag, key in items:
+            if "/" in key:
+                full.setdefault(key, set()).add(tag)
+        # One subscription logged in under two tags: nobody's (audit of 131).
+        out.update({key: next(iter(tags)) for key, tags in full.items() if len(tags) == 1})
+        plain = {tag for tag, key in items if "/" not in key}
+        tags = {tag for tag, _key in items}
+        if len(plain) == 1:
+            out[bare] = next(iter(plain))
+        elif not plain and len(tags) == 1:
+            out[bare] = next(iter(tags))
+        if not plain:
+            out[bare + "/"] = None
     return out
 
 
@@ -377,8 +407,14 @@ def limit_account(entries: list[dict], limit_uuid: str | None) -> str | None:
         if e.get("uuid") == limit_uuid and limit_uuid:
             break
         if e.get("type") == "session-owner" and e.get("accountUuid"):
-            owner = str(e["accountUuid"])
-    return account_uuids().get(owner) if owner else None
+            owner = _owner_key(str(e["accountUuid"]), e.get("organizationUuid"))
+    if not owner:
+        return None
+    ids = account_uuids()
+    if owner in ids:
+        return ids[owner]
+    bare = owner.split("/", 1)[0]
+    return ids.get(bare) if "/" in owner and bare + "/" not in ids else None
 
 
 def terminal_hints(chats: list[dict], live: dict[str, dict], state: dict, record: bool) -> list[str]:
@@ -589,6 +625,16 @@ def tick(dry_run: bool, ignore_reset: bool, include_closed: bool) -> int:
     if not due and not closed:
         return 0
 
+    # L-280: a paused account is not woken; its tabs are moved off it by the automatic
+    # switch and continue on the new account. Left as they are for when it is resumed.
+    paused = set(accounts_config.read_paused())
+    for tag in [t for t in due if t in paused]:
+        # Said only to a person: the LaunchAgent would log it every 2 minutes (audit of 113).
+        if sys.stdin.isatty():
+            print(f"account {tag} is paused: not waking {len(due[tag])} chat(s)")
+        del due[tag]
+    if not due and not closed:
+        return 0
     woken, failed, held = [], [], []
     for tag, group in due.items():
         sockets = [c for c in group if c.get("proc")]

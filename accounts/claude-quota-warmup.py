@@ -252,7 +252,12 @@ def warm(force: bool, names: list[str] | None) -> int:
         log(f"skipped: {now:%H:%M} is past {SKIP_AFTER:%H:%M}, the window would end too late to help")
         return 0
     todo = []
+    paused = set(accounts_config.read_paused())
     for tag in tags:
+        if tag in paused and not names:
+            # L-280: a paused account spends nothing; -a still warms it on purpose.
+            log(f"{tag}: paused, not warmed")
+            continue
         rec = state["accounts"].get(tag, {})
         if not force and (rec.get("last_success") == today or rec.get("blocked_day") == today):
             log(f"{tag}: already {'warmed' if rec.get('last_success') == today else 'found blocked'} today, nothing to do")

@@ -459,6 +459,8 @@ class Tick(unittest.TestCase):
             mock.patch.object(cas, "tabs_elsewhere", side_effect=lambda current: self.elsewhere),
             # Hermetic: never the real cut-moves record (audit of release 24).
             mock.patch.object(cas, "CUT_MOVES", Path(tempfile.mkdtemp(prefix="cas-cm-")) / "cut-moves.json"),
+            # Never the owner's real "off" file (audit of 117).
+            mock.patch.object(cas, "OFF", Path(tempfile.mkdtemp(prefix="cas-off-")) / "off"),
             mock.patch.object(cas, "cca_record_cut", side_effect=lambda d: self.cut_records.append(d)),
             mock.patch.object(cas, "notify", side_effect=lambda *a: self.notified.append(a)),
             mock.patch.object(cas, "log"),

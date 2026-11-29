@@ -69,6 +69,60 @@ def read_order_file(path: Path) -> str | None:
     return ",".join(str(t) for t in order) if isinstance(order, list) and order else None
 
 
+def paused_file_path() -> Path:
+    """The accounts paused from the Latidos cards (`claude-paused.json`, L-280):
+    CLAUDE_ACCOUNTS_PAUSED_FILE, else next to the order file."""
+    if os.environ.get("CLAUDE_ACCOUNTS_PAUSED_FILE"):
+        return Path(os.path.expanduser(os.environ["CLAUDE_ACCOUNTS_PAUSED_FILE"]))
+    return order_file_path().with_name("claude-paused.json")
+
+
+def read_paused(path: Path | None = None) -> dict[str, str]:
+    """Paused accounts, {tag: paused_at ISO}. A paused account is never chosen by the
+    automatic switch, the headless fallback, the quota wake-up or the warm-up, and its
+    Cursor tabs are moved off it, busy ones too, until it is resumed. A missing or broken
+    file pauses nothing."""
+    try:
+        data = json.loads((path or paused_file_path()).read_text())
+    except (OSError, ValueError):
+        return {}
+    paused = data.get("paused") if isinstance(data, dict) else None
+    if not isinstance(paused, dict):
+        return {}
+    return {str(t): str(v or "") for t, v in paused.items() if isinstance(t, str) and t}
+
+
+def write_paused(paused: dict[str, str], path: Path | None = None) -> None:
+    """Replace the paused set atomically."""
+    import datetime as _dt
+    path = path or paused_file_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"paused": dict(sorted(paused.items())),
+                               "updated_at": _dt.datetime.now(_dt.timezone.utc).isoformat()}) + "\n")
+    os.replace(tmp, path)
+
+
+def update_paused(mutate, path: Path | None = None):
+    """Run `mutate(paused)` on the paused set as it is now and save it, under an exclusive
+    lock next to the file, so two writers never lose each other's change (audit of 112).
+    Returns what `mutate` returns; it may raise to abort without writing."""
+    import fcntl
+    path = path or paused_file_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + ".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            paused = read_paused(path)
+            before = dict(paused)
+            result = mutate(paused)
+            if paused != before:
+                write_paused(paused, path)
+            return result
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
 class Account:
     """One Claude login: `dir` is its config folder, `env` the CLAUDE_CONFIG_DIR value to run
     it with (None for the default account, which runs with the variable unset)."""
@@ -77,6 +131,11 @@ class Account:
         self.tag = str(raw["tag"])
         self.label = str(raw.get("label") or self.tag)
         self.email = str(raw.get("email") or "")
+        # One user can sit in several claude.ai organisations, each its own subscription
+        # with its own quota: then the e-mail alone does not tell two accounts apart and
+        # `org_id` (oauthAccount.organizationUuid) does. Empty: any organisation (L-296).
+        self.org_id = str(raw.get("org_id") or "").strip().lower()
+        self.org_name = str(raw.get("org_name") or "").strip()
         cfg = str(raw.get("config_dir") or "")
         self.default = cfg == ""
         self.dir = HOME / ".claude" if self.default else Path(os.path.expanduser(cfg))
@@ -89,6 +148,25 @@ class Account:
 
     def __repr__(self) -> str:
         return f"Account({self.tag!r})"
+
+    def expected(self) -> str:
+        """Who this account must be logged in as, for messages: the e-mail plus the
+        organisation when the account names one."""
+        org = self.org_name or self.org_id
+        return f"{self.email} ({org})" if org and self.email else self.email
+
+    def login_matches(self, email, org_id) -> bool:
+        """True when a login (e-mail, organisation id) is this account's: the same e-mail
+        (any case) and, when the account names an organisation and the login reports one,
+        that one. An unknown organisation (an older CLI) is not a mismatch, as in
+        claude_accounts.identity_problem (audit of 127)."""
+        if not isinstance(email, str) or not email:
+            return False
+        if self.email and email.lower() != self.email.lower():
+            return False
+        if not self.org_id or not isinstance(org_id, str) or not org_id.strip():
+            return True
+        return org_id.strip().lower() == self.org_id
 
 
 class Config:

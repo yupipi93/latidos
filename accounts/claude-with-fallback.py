@@ -264,6 +264,17 @@ def try_order(order: list[str], active: str | None, pinned: str | None, explicit
     return head + fresh + [a for a in seq if a in cooling]
 
 
+def without_paused(order: list[str], paused: set[str]) -> list[str]:
+    """L-280: accounts paused from the Latidos cards are never tried, pinned or not. With
+    every candidate paused the call still runs as ordered (a headless job is never left
+    without an answer) and the log says so."""
+    kept = [a for a in order if a not in paused]
+    if kept or not order:
+        return kept
+    log(f"every account to try is paused ({','.join(order)}): running anyway")
+    return order
+
+
 def wants_stream(args: list[str]) -> bool:
     """`--output-format stream-json` (either spelling) before a `--`."""
     for i, a in enumerate(args):
@@ -742,6 +753,7 @@ def main() -> int:
     now = time.time()
     cooling = {a for a in ACCOUNTS if state.get(a, 0) > now}
     order = try_order(base, active_account(), PINNED or None, explicit, cooling)
+    order = without_paused(order, set(accounts_config.read_paused()))
     stream = wants_stream(args)
 
     skipped: list[str] = []

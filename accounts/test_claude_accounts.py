@@ -44,7 +44,7 @@ FAKE_CLAUDE = textwrap.dedent("""\
     esac
     email="$(echo "$*" | sed -n 's/.*--email \\([^ ]*\\).*/\\1/p')"
     [ "$mode" = wrong ] && email="someone@example.net"
-    printf '{"oauthAccount":{"emailAddress":"%s"}}' "$email" > "$json"
+    printf '{"oauthAccount":{"emailAddress":"%s","organizationUuid":"%s","organizationName":"%s"}}' "$email" "$FAKE_ORG" "$FAKE_ORG" > "$json"
     printf '{"claudeAiOauth":{"accessToken":"sk-ant-oat-SECRET","refreshToken":"sk-ant-ort-SECRET","expiresAt":1,"refreshTokenExpiresAt":%s,"subscriptionType":"team"}}' "$FAKE_NEW_EXP" > "$FAKE_KC/$svc.json"
 """)
 
@@ -126,6 +126,40 @@ class ClaudeAccountsTest(unittest.TestCase):
         self.assertEqual(mt["state"], "wrong")
         self.assertIn("lt@example.com", mt["detail"])
 
+    def with_org(self, org_id="org-max", org_name="Max"):
+        cfg = json.loads(self.config.read_text())
+        cfg["accounts"][1].update(org_id=org_id, org_name=org_name)
+        self.config.write_text(json.dumps(cfg))
+
+    def test_wrong_organisation_in_config(self):
+        # L-296: one user in two organisations; the login of the other one is "wrong".
+        self.with_org()
+        self.emails()
+        self.keychain("Claude Code-credentials", self.now_ms + 10 * DAY_MS)
+        self.keychain("Claude Code-credentials-mt", self.now_ms + 10 * DAY_MS)
+        self.assertEqual(self.status()["mt"]["state"], "ok")  # no organisation recorded yet
+        (self.mtdir / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "MT@example.com", "organizationUuid": "org-std", "organizationName": "Std"}}))
+        mt = self.status()["mt"]
+        self.assertEqual(mt["state"], "wrong")
+        self.assertIn("Std", mt["detail"])
+        self.assertIn("Max", mt["detail"])
+        self.assertEqual((mt["org"], mt["login_org"]), ("Max", "Std"))
+        (self.mtdir / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "mt@example.com", "organizationUuid": "ORG-MAX"}}))
+        self.assertEqual(self.status()["mt"]["state"], "ok")
+
+    def test_login_wrong_organisation_is_reported(self):
+        self.with_org()
+        self.emails()
+        self.keychain("Claude Code-credentials-mt", self.now_ms - DAY_MS)
+        r = self.run_tool("login", "mt", FAKE_ORG="org-std")
+        self.assertEqual(r.returncode, 2)
+        log = (self.tmp / "tool.log").read_text()
+        self.assertIn("must be Max", log)  # told before the browser opens
+        self.assertIn("WRONG USER", log)
+        self.assertEqual(self.run_tool("login", "mt", FAKE_ORG="org-max").returncode, 0)
+
     def test_login_one_account_env_and_profile(self):
         self.emails()
         self.keychain("Claude Code-credentials", self.now_ms + DAY_MS)
@@ -181,6 +215,154 @@ class ClaudeAccountsTest(unittest.TestCase):
         self.assertEqual(self.run_tool("login", "zz").returncode, 3)
         self.assertEqual(self.run_tool("login").returncode, 3)
         self.assertEqual(self.run_tool("login", "lt", "--all").returncode, 3)
+
+    # --- Cursor (L-292) ---
+
+    def jwt(self, exp):
+        import base64
+        body = base64.urlsafe_b64encode(json.dumps({"exp": exp, "sub": "SECRET"}).encode()).decode().rstrip("=")
+        return "h." + body + ".SECRETSIG"
+
+    def cursor_env(self, ide_exp=None, ide_email="lt@example.com", mode="ok"):
+        # fake cursor-agent: prints the sign-in link, waits for the fake open, then stores a token
+        agent = self.tmp / "cursor-agent"
+        agent.write_text(textwrap.dedent(f"""\
+            #!/bin/sh
+            echo "agent args=$* nob=$NO_OPEN_BROWSER" >> "$FAKE_LOG"
+            case "$FAKE_CURSOR" in
+              nolink) echo "Error: something"; exit 1;;
+              hang) echo "https://cursor.com/loginDeepControl?challenge=abc&uuid=1&mode=login"; exec sleep 60;;
+              orphan) echo "https://cursor.com/loginDeepControl?challenge=abc&uuid=1&mode=login"; sleep 60 & exit 1;;
+            esac
+            echo "If your browser didn't open, use this link:"
+            echo "https://cursor.com/loginDeepControl?challenge=abc-_x&uuid=37e6&mode=login&redirectTarget=cli"
+            echo '{{"refreshToken":"x"}}' > /dev/null
+            printf '%s' "$FAKE_CURSOR_TOKEN" > "$FAKE_KC/cursor-refresh-token.json"
+            email=lt@example.com; [ "$FAKE_CURSOR" = wrong ] && email=other@example.net
+            printf '{{"authInfo":{{"email":"%s"}}}}' "$email" > "$FAKE_CURSOR_CFG"
+            echo "Logged in"
+        """))
+        agent.chmod(0o755)
+        opener = self.tmp / "open"
+        opener.write_text('#!/bin/sh\necho "open $*" >> "$FAKE_LOG"\n')
+        opener.chmod(0o755)
+        db = self.tmp / "state.vscdb"
+        if ide_exp is not None:
+            import sqlite3
+            con = sqlite3.connect(db)
+            con.execute("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value BLOB)")
+            con.execute("INSERT OR REPLACE INTO ItemTable VALUES ('cursorAuth/refreshToken', ?)", (self.jwt(ide_exp),))
+            con.execute("INSERT OR REPLACE INTO ItemTable VALUES ('cursorAuth/cachedEmail', ?)", (ide_email,))
+            con.commit()
+            con.close()
+        cfg = json.loads(self.config.read_text())
+        cfg["cursor"] = {"chrome_profile": "Profile 1", "email": "lt@example.com"}
+        self.config.write_text(json.dumps(cfg))
+        return {"CLAUDE_ACCOUNTS_CURSOR_AGENT_BIN": str(agent), "CLAUDE_ACCOUNTS_OPEN_BIN": str(opener),
+                "CLAUDE_ACCOUNTS_CURSOR_STATE_DB": str(db), "CLAUDE_ACCOUNTS_CURSOR_CLI_CONFIG": str(self.tmp / "cli.json"),
+                "FAKE_CURSOR_CFG": str(self.tmp / "cli.json"), "FAKE_CURSOR": mode,
+                "FAKE_CURSOR_TOKEN": self.jwt(int(time.time()) + 60 * 86400), "CLAUDE_ACCOUNTS_CURSOR_APP": "FakeCursor"}
+
+    def cursor_status(self, env):
+        r = self.run_tool("status", "--json", **env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("SECRET", r.stdout)
+        return {a["tag"]: a for a in json.loads(r.stdout)["cursor"]}
+
+    def test_cursor_status_rows(self):
+        self.emails()
+        env = self.cursor_env(ide_exp=int(time.time()) + 2 * 86400)
+        s = self.cursor_status(env)
+        self.assertEqual(s["cursor-ide"]["state"], "soon")
+        self.assertFalse(s["cursor-ide"]["renewable"])
+        self.assertEqual(s["cursor-cli"]["state"], "missing")  # installed, no token yet
+        self.keychain_raw("cursor-refresh-token", self.jwt(int(time.time()) - 60))
+        self.assertEqual(self.cursor_status(env)["cursor-cli"]["state"], "expired")
+        env2 = self.cursor_env(ide_exp=int(time.time()) + 30 * 86400, ide_email="other@example.net")
+        self.assertEqual(self.cursor_status(env2)["cursor-ide"]["state"], "wrong")
+        # neither installed: no rows, Claude rows untouched
+        r = self.run_tool("status", "--json")
+        self.assertEqual(json.loads(r.stdout)["cursor"], [])
+
+    def keychain_raw(self, svc, body):
+        (self.kc / f"{svc}.json").write_text(body)
+
+    def test_cursor_cli_login_opens_link_in_profile(self):
+        self.emails()
+        env = self.cursor_env()
+        r = self.run_tool("login", "cursor-cli", **env)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("Cursor CLI: renovada", r.stdout)
+        calls = self.log.read_text()
+        self.assertIn("agent args=login nob=1", calls)
+        self.assertIn('open -na Google Chrome --args --profile-directory=Profile 1 '
+                      'https://cursor.com/loginDeepControl?challenge=abc-_x&uuid=37e6&mode=login&redirectTarget=cli', calls)
+        self.assertEqual(self.cursor_status(env)["cursor-cli"]["state"], "ok")
+        self.assertNotIn("SECRET", (self.tmp / "tool.log").read_text())
+
+    def test_cursor_cli_login_failures(self):
+        self.emails()
+        env = self.cursor_env()
+        self.assertEqual(self.run_tool("login", "cursor-cli", **{**env, "FAKE_CURSOR": "wrong"}).returncode, 2)
+        self.assertIn("WRONG USER", (self.tmp / "tool.log").read_text())
+        self.assertEqual(self.run_tool("login", "cursor-cli", **{**env, "FAKE_CURSOR": "nolink"}).returncode, 1)
+        started = time.time()
+        self.assertEqual(self.run_tool("login", "cursor-cli", **{**env, "FAKE_CURSOR": "hang"}).returncode, 1)
+        self.assertLess(time.time() - started, 20)
+        self.assertIn("nobody completed", (self.tmp / "tool.log").read_text())
+        # audit of 123: a child left holding stdout after the agent exits is killed at the timeout
+        started = time.time()
+        self.assertEqual(self.run_tool("login", "cursor-cli", **{**env, "FAKE_CURSOR": "orphan"}).returncode, 1)
+        self.assertLess(time.time() - started, 20)
+        # audit of 124: an agent that exits leaves no wait for the timeout and keeps its exit code
+        cfg = json.loads(self.config.read_text())
+        cfg["settings"]["login_timeout_seconds"] = 30
+        self.config.write_text(json.dumps(cfg))
+        started = time.time()
+        self.assertEqual(self.run_tool("login", "cursor-cli", **{**env, "FAKE_CURSOR": "orphan"}).returncode, 1)
+        self.assertLess(time.time() - started, 15)
+        self.assertIn("login failed (exit 1)", (self.tmp / "tool.log").read_text())
+        # audit of 124: exit 0 with no token stored is not "renovada"
+        self.assertEqual(self.run_tool("login", "cursor-cli", **{**env, "FAKE_CURSOR_TOKEN": ""}).returncode, 1)
+        self.assertIn("no login is stored", (self.tmp / "tool.log").read_text())
+
+    def test_cursor_odd_token_keeps_claude_rows(self):
+        # audit of 123: a millisecond exp used to crash the whole status
+        self.emails()
+        self.keychain("Claude Code-credentials", self.now_ms + 10 * DAY_MS)
+        env = self.cursor_env(ide_exp=int(time.time() * 1000) * 1000)
+        r = self.run_tool("status", "--json", **env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data["accounts"][0]["state"], "ok")
+        ide = {a["tag"]: a for a in data["cursor"]}["cursor-ide"]
+        self.assertEqual(ide["state"], "unknown")  # grey, not red: a login would not fix it
+        self.assertIn("ilegible", ide["detail"])
+
+    def test_cursor_tags_reserved(self):
+        cfg = json.loads(self.config.read_text())
+        cfg["accounts"][1]["tag"] = "cursor-cli"
+        self.config.write_text(json.dumps(cfg))
+        self.assertEqual(self.run_tool("status").returncode, 3)
+
+    def test_cursor_ide_click_and_batches(self):
+        self.emails()
+        self.keychain("Claude Code-credentials", self.now_ms + 20 * DAY_MS)
+        self.keychain("Claude Code-credentials-mt", self.now_ms + 20 * DAY_MS)
+        env = self.cursor_env(ide_exp=int(time.time()) - 60)
+        r = self.run_tool("login", "cursor-ide", **env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.log.read_text()
+        self.assertIn("open -na Google Chrome --args --profile-directory=Profile 1\n", calls)
+        self.assertIn("open -a FakeCursor", calls)
+        self.assertNotIn("agent args", calls)
+        # --expired takes the CLI (missing) but never the editor (expired)
+        self.log.unlink()
+        r = self.run_tool("login", "--expired", **env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.log.read_text()
+        self.assertIn("agent args=login", calls)
+        self.assertNotIn("open -a FakeCursor", calls)
 
     def test_nothing_to_renew(self):
         self.emails()

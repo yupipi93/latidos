@@ -52,6 +52,26 @@ class Config(unittest.TestCase):
         self.assertEqual(c.by_tag["home_2"].home_form, "~/.claude.h")
         self.assertEqual(c.tag_for_dir(""), "work")
 
+    def test_same_user_in_two_organisations(self):
+        # L-296: the e-mail alone does not tell the two subscriptions apart.
+        c = self.load({"accounts": [
+            {"tag": "max", "email": "me@example.com", "org_id": " ORG-1 ", "org_name": "Max", "config_dir": "~/.a"},
+            {"tag": "std", "email": "me@example.com", "org_id": "org-2", "config_dir": "~/.b"},
+            {"tag": "any", "email": "me@example.com", "config_dir": "~/.c"}]})
+        mx, std, anyorg = (c.by_tag[t] for t in ("max", "std", "any"))
+        self.assertTrue(mx.login_matches("ME@example.com", "org-1"))
+        self.assertFalse(mx.login_matches("me@example.com", "org-2"))
+        self.assertTrue(mx.login_matches("me@example.com", None))  # unknown organisation (audit of 127)
+        self.assertFalse(mx.login_matches(["me@example.com"], "org-1"))
+        self.assertTrue(mx.login_matches("me@example.com", 5))
+        self.assertFalse(mx.login_matches(None, "org-1"))
+        self.assertTrue(std.login_matches("me@example.com", "ORG-2"))
+        self.assertFalse(std.login_matches("other@example.com", "org-2"))
+        self.assertTrue(anyorg.login_matches("me@example.com", "whatever"))
+        self.assertEqual(mx.expected(), "me@example.com (Max)")
+        self.assertEqual(std.expected(), "me@example.com (org-2)")
+        self.assertEqual(anyorg.expected(), "me@example.com")
+
     def test_notifier_path_command_or_string(self):
         c = self.load({"notify": "echo"})
         self.assertEqual(c.notify_argv, ["echo"])
@@ -84,6 +104,38 @@ class Config(unittest.TestCase):
         z = accounts_config.zone("Europe/Madird")
         self.assertIsNotNone(z)
         self.assertEqual(str(accounts_config.zone("Europe/Madrid")), "Europe/Madrid")
+
+
+class OrgChecks(unittest.TestCase):
+    """Audit of 127: the Cursor and T3 switches compare the organisation and survive odd
+    `claude auth status` values."""
+
+    def test_cursor_and_t3_compare_the_organisation(self):
+        import importlib.util
+        import io
+        for name, file in (("cca_org_t", "cursor-claude-account.py"), ("t3_org_t", "t3-claude-account.py")):
+            spec = importlib.util.spec_from_file_location(name, HERE / file)
+            m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(m)
+            tag = next(iter(m.ACCOUNTS))
+            acct = accounts_config.Account({"tag": tag, "email": "me@example.com", "org_id": "org-1",
+                                            "org_name": "Max", "config_dir": "~/.x"})
+            m.ACCOUNTS[tag].update(acct=acct, email=acct.email, who=acct.expected())
+
+            def status(**kw):
+                return mock.patch.object(m.subprocess, "run", return_value=mock.Mock(stdout=json.dumps({"loggedIn": True, **kw})))
+            with status(email="me@example.com", orgId="org-2", orgName="Std"):
+                self.assertEqual(m.auth_identity(tag), ("me@example.com", "org-2", "Std"))
+            with status(email=["x"], orgId=5):
+                self.assertEqual(m.auth_identity(tag), (None, None, None))
+            if name == "cca_org_t":
+                with status(email="me@example.com", orgId="org-2", orgName="Std"), \
+                        mock.patch.object(m.sys, "stderr", new=io.StringIO()) as err:
+                    self.assertEqual(m.verify(tag), 1)
+                self.assertIn("me@example.com (Std)", err.getvalue())
+                self.assertIn("me@example.com (Max)", err.getvalue())
+                with status(email="ME@example.com", orgId="ORG-1"):
+                    self.assertEqual(m.verify(tag), 0)
 
 
 class NoAccounts(unittest.TestCase):

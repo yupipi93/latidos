@@ -205,7 +205,7 @@ DEFAULT_SETTINGS = {
     # Card colour per account tag, e.g. {"work": "#d81b4a"}; others get a palette colour.
     "account_colors": {},
     # Where each account tag's Claude Code login lives: its config folder or its
-    # .claude.json, e.g. {"work": "~/.claude-work"}. Read for the account id only, so every
+    # .claude.json, e.g. {"work": "~/.claude-work"}. Read for the account and organisation ids only, so every
     # call is credited to the account that really made it (a chat keeps the account it
     # started on after the default changes). Empty: calls follow the active card.
     "account_logins": {},
@@ -1296,6 +1296,48 @@ MIGRATIONS = (("calls", "account", "TEXT"), ("files", "owner", "TEXT"), ("sessio
 ACCOUNT_BACKFILL_S = 3 * 86400
 
 
+def _migrate_org_keys(con):
+    """L-296 stored calls under "<account>/<organisation>"; older ones kept the bare
+    account id. When two configured logins share a bare id (one user in two
+    organisations), the bare id cannot tell them apart, but the transcripts can: once per
+    such set of ids, the sessions whose transcript is still on disk forget that account
+    and their files (subagents' too) are read again, so the ingest stores the full key
+    (audit of 127). A call whose transcript is gone keeps its bare id (audit of 128)."""
+    shared = shared_bare_ids()
+    done = con.execute("SELECT v FROM meta WHERE k = 'org_keys_reread'").fetchone()
+    try:
+        done = set(json.loads(done[0])) if done else set()
+    except (ValueError, TypeError):
+        done = set()
+    todo = [u for u in shared if u not in done]
+    if not todo:
+        return
+    marks = ",".join("?" * len(todo))
+    sids = {r[0] for r in con.execute(
+        "SELECT DISTINCT session_id FROM calls WHERE account IN (%s) AND session_id IS NOT NULL" % marks, todo)}
+    # One pass over the files (audit of 128: a LIKE per session was sessions x files):
+    # a session's own file is <sid>.jsonl, its subagents' sit under <sid>/.
+    paths, alive = [], set()
+    for (p,) in con.execute("SELECT path FROM files"):
+        own = os.path.splitext(os.path.basename(p))[0]
+        hit = own if own in sids else next((d for d in p.split(os.sep)[:-1] if d in sids), None)
+        if hit:
+            paths.append(p)
+            if own == hit and os.path.exists(p):
+                alive.add(hit)
+    alive = sorted(alive)
+    for i in range(0, len(alive), 500):
+        chunk = alive[i:i + 500]
+        q = ",".join("?" * len(chunk))
+        con.execute("UPDATE calls SET account = NULL WHERE account IN (%s) AND session_id IN (%s)" % (marks, q),
+                    todo + chunk)
+        con.execute("UPDATE sessions SET account = NULL WHERE account IN (%s) AND session_id IN (%s)" % (marks, q),
+                    todo + chunk)
+    con.executemany("UPDATE files SET offset = 0, size = -1, owner = NULL WHERE path = ?", [(p,) for p in paths])
+    con.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('org_keys_reread', ?)",
+                (json.dumps(sorted(done | set(todo))),))
+
+
 def _migrate(con):
     added = []
     for table, col, typ in MIGRATIONS:
@@ -1333,9 +1375,20 @@ def _login_file(where):
     return inside if os.path.exists(inside) or not os.path.exists(p + ".json") else p + ".json"
 
 
+def owner_key(account_uuid, org_uuid=None):
+    """The account id calls are stored under: "<accountUuid>/<organizationUuid>". One user
+    in two claude.ai organisations has one accountUuid and two subscriptions, told apart
+    only by the organisation (L-296). Records without an organisation keep the bare id."""
+    if not isinstance(account_uuid, str) or not account_uuid:
+        return None
+    if isinstance(org_uuid, str) and org_uuid:
+        return account_uuid[:64] + "/" + org_uuid[:64]
+    return account_uuid[:64]
+
+
 def _account_id(path):
-    """oauthAccount.accountUuid of one Claude Code config file, re-read when it changes.
-    Only the id is kept (never the e-mail or anything else of the file)."""
+    """owner_key() of one Claude Code config file's oauthAccount, re-read when it changes.
+    Only the ids are kept (never the e-mail or anything else of the file)."""
     try:
         mtime = os.stat(path).st_mtime
     except OSError:
@@ -1350,20 +1403,81 @@ def _account_id(path):
         # Caught mid-write, say: keep the last good id and try again next time.
         return hit[1] if hit else None
     acc = d.get("oauthAccount") if isinstance(d, dict) else None
-    uid = acc.get("accountUuid") if isinstance(acc, dict) else None
-    uid = uid if isinstance(uid, str) and uid else None
+    uid = owner_key(acc.get("accountUuid"), acc.get("organizationUuid")) if isinstance(acc, dict) else None
     _ACCOUNT_IDS[path] = (mtime, uid)
     return uid
 
 
-def account_map(logins=None):
-    """{account id: tag} from the configured logins."""
+def bare_rule(logins):
+    """From [(tag, id)] of the configured logins, where `id` is "<account>/<org>" or a
+    bare "<account>" (a login file without organisation): {id: tag} for the full keys,
+    the bare id's owner and the "<account>/" markers. Quota resume's `account_uuids`
+    keeps a copy of this rule (test_latidos checks they agree).
+
+    A bare id (calls before L-296, or a client that writes no organisation) belongs to
+    the one login whose file names no organisation; with none such, to the only login of
+    that account; otherwise to nobody (two bare files, or two organisations: then the
+    transcripts are read again, `_migrate_org_keys`). "<account>/" (value None) marks an
+    account whose logins all name their organisation: a call of another organisation of
+    it is nobody's (audits of 128, 129, 130). Never a stored id."""
+    by_bare = {}
+    for tag, uid in logins:
+        by_bare.setdefault(uid.split("/", 1)[0], []).append((tag, uid))
     out = {}
+    for bare, items in by_bare.items():
+        full = {}
+        for tag, uid in items:
+            if "/" in uid:
+                full.setdefault(uid, set()).add(tag)
+        # One subscription logged in under two tags: nobody's, never the last one read
+        # (audit of 131).
+        out.update({uid: next(iter(tags)) for uid, tags in full.items() if len(tags) == 1})
+        plain = {tag for tag, uid in items if "/" not in uid}
+        tags = {tag for tag, _uid in items}
+        if len(plain) == 1:
+            out[bare] = next(iter(plain))
+        elif not plain and len(tags) == 1:
+            out[bare] = next(iter(tags))
+        if not plain:
+            out[bare + "/"] = None
+    return out
+
+
+def _login_ids(logins=None):
+    out = []
     for tag, where in (ACCOUNT_LOGINS if logins is None else logins).items():
         uid = _account_id(_login_file(where))
         if uid:
-            out[uid] = tag
+            out.append((tag, uid))
     return out
+
+
+def account_map(logins=None):
+    """{account id: tag} from the configured logins (`bare_rule`)."""
+    return bare_rule(_login_ids(logins))
+
+
+def shared_bare_ids(logins=None):
+    """Bare account ids that more than one configured login has, with or without an
+    organisation in its file (audit of 130): their bare calls are read again."""
+    seen = {}
+    for tag, uid in _login_ids(logins):
+        seen.setdefault(uid.split("/", 1)[0], set()).add(tag)
+    return sorted(u for u, tags in seen.items() if len(tags) > 1)
+
+
+def tag_of(ids, account_id):
+    """The tag of a stored account id: the full key; for a full key no login has, its bare
+    part only when the logins of that account name no organisation (a login file written
+    by an older client). An organisation that is not configured is no account's."""
+    if not account_id:
+        return None
+    tag = ids.get(account_id)
+    if tag is None and "/" in account_id:
+        bare = account_id.split("/", 1)[0]
+        if bare + "/" not in ids:
+            tag = ids.get(bare)
+    return tag
 
 
 # Bedrock ids: "anthropic.claude-...", with or without a cross-region profile prefix
@@ -1385,7 +1499,7 @@ def call_origin(model, account_id, ids):
         return "vertex"
     if m and not m.startswith("claude") and not m.startswith("<"):
         return "other"
-    tag = ids.get(account_id)
+    tag = tag_of(ids, account_id)
     return "acct:" + tag if tag else "claude"
 
 
@@ -1407,7 +1521,7 @@ def account_use(con, lock, now_ms=None):
                            (now_ms - ACCOUNT_RECENT_MS,)).fetchall()
     out = {}
     for uid, last, n in rows:
-        tag = ids.get(uid)
+        tag = tag_of(ids, uid)
         if tag:
             cur = out.setdefault(tag, {"last": 0, "calls": 0})
             cur["last"] = max(cur["last"], last)
@@ -1424,6 +1538,22 @@ def connect(path):
     _migrate(con)
     con.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('data_version', ?)", (str(int(time.time())),))
     con.commit()
+    # Under the scan lock, so a scan running in another process (the server while a hand
+    # run `ingest` connects) cannot write back offsets this resets (audit of 129). Busy:
+    # it runs on a later connect, its marker is written only when it ran.
+    try:
+        with open(path + ".scan.lock", "w") as lock_fh:
+            try:
+                fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return con
+            try:
+                _migrate_org_keys(con)
+                con.commit()
+            finally:
+                fcntl.flock(lock_fh, fcntl.LOCK_UN)
+    except OSError:
+        pass
     return con
 
 
@@ -1446,7 +1576,8 @@ def parse_line(line):
         except ValueError:
             return None
         if isinstance(d, dict) and d.get("type") == "session-owner" and isinstance(d.get("accountUuid"), str):
-            return ("owner", d["accountUuid"][:64])
+            key = owner_key(d["accountUuid"], d.get("organizationUuid"))
+            return ("owner", key) if key else None
         return None
     if '"usage"' in line:
         try:
@@ -1577,6 +1708,16 @@ class Ingestor:
             except OSError:
                 return 0
             try:
+                # A pending organisation re-read (skipped at connect while another process
+                # scanned, or a login added while running) runs here, under the same lock
+                # (audit of 130).
+                with self.lock:
+                    try:
+                        _migrate_org_keys(self.con)
+                        self.con.commit()
+                    except Exception as exc:  # never stops the ingest (audit of 131)
+                        self.con.rollback()
+                        print("latidos: organisation re-read failed: %s" % exc, file=sys.stderr)
                 return self._scan()
             finally:
                 fcntl.flock(lock_fh, fcntl.LOCK_UN)
@@ -1724,7 +1865,7 @@ class Ingestor:
                             "seq": self.seq, "t": c[1], "project": proj, "client": group,
                             "model": c[3], "tokens": c[7] + c[8] + c[9] + c[10] + c[11],
                             "usd": round(c[13], 6), "session": c[2],
-                            "account": tags.get(acc_of(c)),
+                            "account": tag_of(tags, acc_of(c)),
                             "origin": call_origin(c[3], acc_of(c), tags)}))
                 self.recent = self.recent[-1000:]
             self.con.commit()
@@ -1885,11 +2026,19 @@ class HomeAccounts:
                              "error_code": "loading", "colors": self.colors}
 
 
+class ControlRefused(Exception):
+    """The control said no for a reason the page explains (`code`)."""
+    def __init__(self, msg, code):
+        super().__init__(msg)
+        self.code = code
+
+
 class ControlBusy(Exception):
     """An account switch started from the page is still running (`tag`: its account)."""
-    def __init__(self, message, tag=None):
+    def __init__(self, message, tag=None, kind=None):
         Exception.__init__(self, message)
         self.tag = tag
+        self.kind = kind  # "activate" or "drain" (L-280), so the page names the right run
 
 
 ACCOUNT_TAG_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
@@ -1917,7 +2066,9 @@ class AccountControl:
     """The optional account control (config `account_control`): a local command that
     reports the accounts' priority and score (`state`), switches the default account
     (`activate <tag>`, minutes long, started in the background; its progress comes back in
-    `state`) and saves the priority (`order a,b,c`). Latidos never touches an account
+    `state`), saves the priority (`order a,b,c`), pauses or resumes an account
+    (`pause|resume <tag>`) and moves its Cursor tabs off it (`drain <tag>`, in the
+    background like `activate`; L-280). Latidos never touches an account
     itself: it only runs that command, after a click on the page."""
     TTL = 15
     STATE_TIMEOUT = 25
@@ -1938,6 +2089,7 @@ class AccountControl:
         self.lock = threading.RLock()
         self.started = 0.0   # when this server last started an activation
         self.started_tag = None  # ...and for which account
+        self.started_verb = None  # ...and which run (activate or drain)
 
     @property
     def enabled(self):
@@ -2001,7 +2153,7 @@ class AccountControl:
         begun = self._begun((data or {}).get("activation") or {})
         caught_up = begun is not None and begun >= self.started - 0.5
         waiting = not caught_up and time.time() - self.started < self.LAUNCH_WAIT_S
-        return {"started_ms": int(self.started * 1000), "tag": self.started_tag,
+        return {"started_ms": int(self.started * 1000), "tag": self.started_tag, "kind": self.started_verb,
                 # Launched and not reported by the command yet: the page shows this account
                 # as switching, not the previous run's (audit of 79).
                 "pending": bool(waiting),
@@ -2011,11 +2163,15 @@ class AccountControl:
         tags = [a.get("tag") for a in (self.state().get("accounts") or []) if isinstance(a, dict)]
         return tag in tags
 
-    def activate(self, tag):
+    def _check_tag(self, tag):
         if not self.enabled:
             raise PermissionError("no account control configured")
         if not isinstance(tag, str) or not ACCOUNT_TAG_RE.match(tag):
             raise ValueError("unknown account")
+
+    def _start(self, verb, tag):
+        """Launch a long run (`activate` or `drain`) in the background, one at a time."""
+        self._check_tag(tag)
         with self.lock:
             if not self._known(tag):
                 raise ValueError("unknown account")
@@ -2023,16 +2179,53 @@ class AccountControl:
             now_state = self.state(fresh=True)
             if now_state.get("busy"):
                 launch = now_state.get("launch") or {}
+                act = now_state.get("activation") or {}
                 raise ControlBusy("an account switch is already running",
-                                  launch.get("tag") if launch.get("pending") else (now_state.get("activation") or {}).get("tag"))
-            self.started, self.started_tag = time.time(), tag
+                                  launch.get("tag") if launch.get("pending") else act.get("tag"),
+                                  self.started_verb if launch.get("pending") else act.get("kind") or "activate")
+            self.started, self.started_tag, self.started_verb = time.time(), tag, verb
             try:
-                self.spawn(self.argv + ["activate", tag])
+                self.spawn(self.argv + [verb, tag])
             except OSError:
                 self.started, self.started_tag = 0.0, None
                 raise
             self.at = 0.0
         return {"ok": True, "tag": tag, "started": True, "started_ms": int(self.started * 1000)}
+
+    def activate(self, tag):
+        return self._start("activate", tag)
+
+    def drain(self, tag):
+        """L-280: move every Cursor tab of `tag` to the default account now, busy ones too."""
+        return self._start("drain", tag)
+
+    def pause(self, tag, on):
+        """L-280: pause (never chosen, emptied) or resume an account. Pausing also starts a
+        drain; when another run holds the control, the auto switch's next tick empties it."""
+        self._check_tag(tag)
+        if not isinstance(on, bool):
+            raise ValueError("paused must be true or false")
+        with self.lock:
+            if not self._known(tag):
+                raise ValueError("unknown account")
+        code, data = self._json(["pause" if on else "resume", tag], self.ORDER_TIMEOUT)
+        if code != 0 or not data.get("ok"):
+            if data.get("error") == "last_account":
+                raise ControlRefused("the last unpaused account cannot be paused", "last_account")
+            raise ValueError("control refused: %s" % data.get("error", code))
+        with self.lock:
+            self.at = 0.0
+        res = {"ok": True, "tag": tag, "paused": data.get("paused") or [], "drain": None}
+        # An unknown tab count (None) still drains: the move finds the tabs itself (audit of 113).
+        if on and (data.get("active") or data.get("cursor_tabs") != 0):
+            try:
+                res["drain"] = self._start("drain", tag)
+            except ControlBusy:
+                res["drain"] = {"started": False, "error_code": "busy"}
+            except OSError:
+                # The pause is saved; only the immediate move failed to start (audit of 116).
+                res["drain"] = {"started": False, "error_code": "spawn_failed"}
+        return res
 
     def order(self, order):
         if not self.enabled:
@@ -3096,7 +3289,8 @@ def make_handler(app):
             refused), on top of the Host guard."""
             path = urlparse(self.path).path
             if path not in ("/api/rename", "/api/assign", "/api/claude-control/activate",
-                            "/api/claude-control/order", "/api/logins/renew"):
+                            "/api/claude-control/order", "/api/claude-control/pause",
+                            "/api/claude-control/drain", "/api/logins/renew"):
                 return self._refuse()
             if not self._host_ok():
                 return self._send(421, "misdirected request\n", "text/plain; charset=utf-8")
@@ -3118,6 +3312,10 @@ def make_handler(app):
                     return self._send(200, {"ok": True, "name": name})
                 if path == "/api/claude-control/activate":
                     return self._send(202, app.control.activate(body.get("tag")))
+                if path == "/api/claude-control/drain":
+                    return self._send(202, app.control.drain(body.get("tag")))
+                if path == "/api/claude-control/pause":
+                    return self._send(200, app.control.pause(body.get("tag"), body.get("paused")))
                 if path == "/api/claude-control/order":
                     return self._send(200, app.control.order(body.get("order")))
                 if path == "/api/logins/renew":
@@ -3127,7 +3325,10 @@ def make_handler(app):
             except EditConflict as exc:
                 return self._send(409, {"error": str(exc), "file": exc.file})
             except ControlBusy as exc:
-                return self._send(409, {"error": str(exc), "error_code": "busy", "tag": exc.tag})
+                return self._send(409, {"error": str(exc), "error_code": "busy", "tag": exc.tag,
+                                        "kind": getattr(exc, "kind", None)})
+            except ControlRefused as exc:
+                return self._send(409, {"error": str(exc), "error_code": exc.code})
             except PermissionError as exc:
                 return self._send(403, {"error": str(exc), "error_code": "no_control"})
             except subprocess.SubprocessError as exc:

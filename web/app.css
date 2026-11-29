@@ -76,18 +76,30 @@ button { font: inherit; color: inherit; }
 }
 .brand { display: flex; align-items: center; gap: 10px; margin-right: auto; min-width: 0; }
 .brand-name { font-weight: 650; letter-spacing: .02em; font-size: 17px; }
+/* L-288: transform only. The soft ring that used to be an animated box-shadow (repainted
+   every frame) is ::before, a disc in the soft colour scaled out from under the dot
+   (::after): radius 6 px + spread = 6 px x scale, so 7 px is x2.1667 and 3 px is x1.5. */
 .heart {
-  width: 12px; height: 12px; border-radius: 50%; background: var(--pulse);
-  box-shadow: 0 0 0 0 var(--pulse-soft);
+  position: relative;
+  width: 12px; height: 12px; border-radius: 50%;
   animation: beat 1.1s ease-in-out infinite;
 }
-.heart.slow { animation-duration: 2.4s; }
-.heart.off { background: var(--faint); animation: none; }
+.heart::before, .heart::after { content: ""; position: absolute; inset: 0; border-radius: 50%; }
+.heart::before { background: var(--pulse-soft); animation: beat-ring 1.1s ease-in-out infinite; }
+.heart::after { background: var(--pulse); }
+.heart.slow, .heart.slow::before { animation-duration: 2.4s; }
+.heart.off, .heart.off::before { animation: none; }
+.heart.off::after { background: var(--faint); }
 @keyframes beat {
-  0%, 100% { transform: scale(1); box-shadow: 0 0 0 0 var(--pulse-soft); }
-  14% { transform: scale(1.35); box-shadow: 0 0 0 7px var(--pulse-soft); }
+  0%, 100% { transform: scale(1); }
+  14% { transform: scale(1.35); }
   28% { transform: scale(1); }
-  42% { transform: scale(1.2); box-shadow: 0 0 0 3px var(--pulse-soft); }
+  42% { transform: scale(1.2); }
+}
+@keyframes beat-ring {
+  0%, 100% { transform: scale(1); }
+  14% { transform: scale(2.1667); }
+  42% { transform: scale(1.5); }
 }
 .status {
   font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -97,7 +109,7 @@ button { font: inherit; color: inherit; }
 :root[data-theme="dark"] .status.warn { color: #f0c55a; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .status.warn { color: #f0c55a; } }
 
-.ranges { display: flex; gap: 4px; flex-wrap: wrap; padding: 3px; border-radius: 999px; background: var(--card); border: 1px solid var(--card-line); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }
+.ranges { display: flex; gap: 4px; flex-wrap: wrap; padding: 3px; border-radius: 999px; background: var(--card); border: 1px solid var(--card-line); }
 .ranges button {
   border: 0; background: transparent; padding: 6px 12px; border-radius: 999px; cursor: pointer;
   color: var(--muted); font-size: 13.5px; transition: background .25s, color .25s, transform .12s;
@@ -109,9 +121,11 @@ button { font: inherit; color: inherit; }
 .tools { display: flex; gap: 6px; }
 .chip {
   min-width: 36px; height: 34px; padding: 0 10px; border-radius: 999px; cursor: pointer;
-  border: 1px solid var(--card-line); background: var(--card); backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px); font-weight: 600; transition: transform .12s;
+  border: 1px solid var(--card-line); background: var(--card); font-weight: 600; transition: transform .12s;
 }
+/* L-288: the top bar's chips sit on the nebula only (the bar does not stick), and a blurred
+   gradient is the same gradient: no backdrop-filter there. The zoom chip floats over the
+   cells and keeps its glass. */
 /* Language: the flag of the language on screen; a tap switches to the other one. */
 .lang-chip { font-size: 16px; line-height: 1; padding: 0 8px; }
 /* Sound (L-172): the speaker; lit with the ink ring while it plays. */
@@ -243,7 +257,8 @@ body.refreshing .ranking { opacity: .85; }
   content: ""; position: absolute; left: 50%; top: 100%; width: 1px; height: var(--stem, 18px);
   background: linear-gradient(var(--faint), transparent);
 }
-@keyframes bob { 0%, 100% { margin-top: 0; } 50% { margin-top: -4px; } }
+/* L-288: `translate` (composited, adds to the transform that places the tag), not margin-top. */
+@keyframes bob { 0%, 100% { translate: 0 0; } 50% { translate: 0 -4px; } }
 .tip {
   position: absolute; top: 6px; left: 0; pointer-events: none; z-index: 3;
   padding: 6px 10px; border-radius: 10px; font-size: 12.5px; white-space: nowrap;
@@ -306,7 +321,7 @@ body.refreshing .ranking { opacity: .85; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .nebula, .heart, .moment { animation: none; }
+  .nebula, .heart, .heart::before, .moment { animation: none; }
   .big .strip { transition: none; }
   .floater { animation-duration: 1.2s; }
 }
@@ -328,7 +343,7 @@ body.refreshing .ranking { opacity: .85; }
 .d-agent { font-size: 10.5px; font-weight: 650; color: var(--muted); white-space: nowrap; }
 
 /* Zoom */
-.zoom-chip { position: absolute; z-index: 4; left: 50%; transform: translateX(-50%); top: 0; font-size: 13px; font-weight: 600; }
+.zoom-chip { position: absolute; z-index: 4; left: 50%; transform: translateX(-50%); top: 0; font-size: 13px; font-weight: 600; backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }
 @media (min-width: 761px) {
   /* Desktop only: on the phone the hero sits above the canvas, so a card there would
      shift the canvas under the fingers mid-pinch. */
@@ -531,6 +546,15 @@ body.refreshing .ranking { opacity: .85; }
   .ranges:has(#custom-range:not([hidden])) { flex-wrap: wrap; }
   .ranges #custom-range { flex-basis: 100%; }
 }
+/* L-302: on a phone a picked stretch gets the second row with its steps around it,
+   the calendar chip stays on the first row with the ranges. */
+@media (max-width: 760px) {
+  .ranges:has(#custom-range:not([hidden])) { flex-wrap: wrap; border-radius: 20px; row-gap: 4px; }
+  .ranges .cal-btn { order: 1; }
+  .ranges .step { order: 2; flex: 0 0 34px; }
+  .ranges #custom-range { order: 3; flex: 1 1 calc(100% - 76px); }
+  .ranges #step-fwd { order: 4; }
+}
 
 /* Account control (L-148): priority, groups, the right-click menu, drag to reorder. */
 .q-group { font-size: 9.5px; font-weight: 650; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); opacity: .75; margin: 0 2px -3px; grid-column: 1 / -1; cursor: default; }
@@ -554,6 +578,10 @@ body.refreshing .ranking { opacity: .85; }
   .q-best::before { content: "\2605"; font-size: 10px; }
 }
 .qcard[data-switching] { animation: q-switch 1.1s ease-in-out infinite; }
+.q-paused { flex: none; margin-left: 4px; font-size: 9.5px; font-weight: 650; padding: 0 6px; border-radius: 999px; color: var(--q-warn); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--q-warn) 60%, transparent); }
+.q-paused::before { content: "\23F8\FE0E\00a0"; }
+.qcard[data-paused] { opacity: .62; filter: saturate(.4); }
+.qcard[data-paused]:hover, .qcard[data-paused]:focus-visible { opacity: .9; }
 @keyframes q-switch { 50% { box-shadow: 0 0 0 2px var(--tag), 0 0 26px -4px var(--tag), var(--shadow); } }
 @media (prefers-reduced-motion: reduce) { .qcard[data-switching] { animation: none; border-style: dotted; } }
 .q-note { margin: 8px 2px 0; font-size: 11px; line-height: 1.35; color: var(--muted); }
@@ -605,22 +633,31 @@ body.refreshing .ranking { opacity: .85; }
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 8' preserveAspectRatio='none'%3E%3Cpath d='M0 4.5C15 1 25 1 40 4.5S65 8 80 4.5 105 1 120 4.5V8H0z'/%3E%3C/svg%3E") repeat-x 0 0 / 120px 7px;
   animation: q-wave 7s linear infinite;
 }
-.q-wave-back { height: 9px; opacity: .55; -webkit-mask-size: 170px 9px; mask-size: 170px 9px; animation-name: q-wave-back; animation-duration: 11s; }
-@keyframes q-wave { to { -webkit-mask-position: -120px 0; mask-position: -120px 0; } }
-@keyframes q-wave-back { from { -webkit-mask-position: -170px 0; mask-position: -170px 0; } to { -webkit-mask-position: 0 0; mask-position: 0 0; } }
+/* L-288: the waves move by transform under their own (static) mask: each strip is one wave
+   period wider than the card, which clips it, and slides by one period. Same picture as
+   the animated mask-position it replaces, without a repaint per frame. */
+.q-wave { right: -120px; }
+.q-wave-back { left: -170px; right: 0; height: 9px; opacity: .55; -webkit-mask-size: 170px 9px; mask-size: 170px 9px; animation-name: q-wave-back; animation-duration: 11s; }
+@keyframes q-wave { to { transform: translateX(-120px); } }
+@keyframes q-wave-back { from { transform: translateX(0); } to { transform: translateX(170px); } }
 /* Bubbles rise through the water, linger a moment at the surface and fade. */
 .q-bub {
-  position: absolute; bottom: 0; width: var(--s, 3px); height: var(--s, 3px); border-radius: 50%; opacity: 0;
-  background: color-mix(in srgb, var(--tag) 35%, transparent);
-  box-shadow: inset 0 0 0 .5px color-mix(in srgb, var(--tag) 60%, transparent);
+  position: absolute; top: 0; bottom: 0; width: var(--s, 3px); opacity: 0;
   animation: q-bub 7s ease-in infinite;
 }
+/* L-288: the bubble rises by transform, not by `bottom` (a layout per frame): the element
+   spans the water's height, so translateY(-100%) is the old bottom: 100%; the dot is ::after. */
+.q-bub::after {
+  content: ""; position: absolute; left: 0; bottom: 0; width: var(--s, 3px); height: var(--s, 3px); border-radius: 50%;
+  background: color-mix(in srgb, var(--tag) 35%, transparent);
+  box-shadow: inset 0 0 0 .5px color-mix(in srgb, var(--tag) 60%, transparent);
+}
 @keyframes q-bub {
-  0% { bottom: 0; opacity: 0; transform: translateX(0); }
+  0% { transform: translate(0, 0); opacity: 0; }
   12% { opacity: .8; }
-  70% { bottom: calc(100% - 4px); transform: translateX(3px); opacity: .8; }
-  88% { bottom: calc(100% - 3px); transform: translateX(-1px); opacity: .6; }
-  100% { bottom: calc(100% - 2px); transform: translateX(1px); opacity: 0; }
+  70% { transform: translate(3px, calc(-100% + 4px)); opacity: .8; }
+  88% { transform: translate(-1px, calc(-100% + 3px)); opacity: .6; }
+  100% { transform: translate(1px, calc(-100% + 2px)); opacity: 0; }
 }
 .q-water[data-low] .q-bub { display: none; }
 .q-water[data-empty] .q-wave { display: none; }
@@ -652,4 +689,89 @@ body.refreshing .ranking { opacity: .85; }
   .q-active.q-out { font-size: 0; width: 10px; height: 10px; padding: 0; }
   .q-login { align-items: flex-start; }
   .q-login-text { white-space: normal; }
+}
+
+/* L-302: steps around the chosen stretch, the calendar chip and the heat calendar. */
+.ranges .step { padding: 6px 9px; font-size: 16px; line-height: 1; font-weight: 600; }
+.ranges .step:disabled { opacity: .3; cursor: default; }
+.ranges .cal-btn { display: inline-flex; align-items: center; justify-content: center; padding: 6px 10px; }
+.ranges .cal-btn[aria-expanded="true"] { background: var(--ink); color: var(--bg); }
+.ranges .cal-btn svg { display: block; }
+.cal {
+  position: absolute; z-index: 30; top: calc(100% + 2px); left: 50%;
+  width: min(780px, calc(100vw - 32px)); max-height: min(76vh, 680px);
+  transform: translateX(-50%); display: flex; flex-direction: column;
+  padding: 16px 18px 12px; animation: cal-in .28s cubic-bezier(.16, 1, .3, 1);
+}
+@keyframes cal-in { from { opacity: 0; transform: translate(-50%, -8px) scale(.98); } }
+.cal-head { display: flex; align-items: baseline; gap: 12px; }
+.cal-head .eyebrow { margin: 0; }
+.cal-sel { margin: 0 auto 0 0; font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; min-height: 1.2em; }
+.cal-sel .muted { color: var(--muted); font-weight: 500; }
+.cal-head .close { margin: -6px -8px 0 0; }
+.cal-quick { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 8px; }
+.cal-quick button {
+  border: 1px solid var(--card-line); background: var(--card); color: var(--muted); border-radius: 999px;
+  padding: 5px 12px; font-size: 13px; cursor: pointer; transition: color .2s, border-color .2s, transform .12s;
+}
+.cal-quick button:hover { color: var(--ink); border-color: var(--ink); }
+.cal-quick button:active { transform: scale(.95); }
+.cal-months {
+  overflow-y: auto; overscroll-behavior: contain; padding: 6px 2px 4px;
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(218px, 1fr)); gap: 18px 22px;
+  scrollbar-width: thin; touch-action: pan-y;
+}
+.cal-month { min-width: 0; }
+.cal-mtitle {
+  display: flex; justify-content: space-between; align-items: baseline; gap: 8px; width: 100%;
+  border: 0; background: none; padding: 4px 4px 6px; margin: 0; cursor: pointer; color: var(--ink);
+  font-size: 13.5px; font-weight: 650; border-radius: 8px; font-variant-numeric: tabular-nums;
+}
+.cal-mtitle span { color: var(--muted); font-weight: 500; font-size: 12px; }
+.cal-mtitle:hover { background: var(--line); }
+.cal-grid { display: grid; grid-template-columns: 14px repeat(7, minmax(0, 1fr)); gap: 3px; }
+.cal-dow { text-align: center; font-size: 10.5px; color: var(--faint); font-weight: 600; padding-bottom: 2px; }
+.cal-wk {
+  border: 0; padding: 0; background: none; cursor: pointer; border-radius: 4px;
+  display: flex; align-items: center; justify-content: center;
+}
+.cal-wk::before { content: ""; width: 3px; height: 60%; border-radius: 2px; background: var(--line); transition: background .2s, height .2s; }
+.cal-wk:hover::before, .cal-wk:focus-visible::before { background: var(--ink); height: 80%; }
+.cal-day {
+  position: relative; aspect-ratio: 1; min-width: 0; border-radius: 8px; cursor: pointer;
+  border: 1px solid transparent; padding: 0; font: inherit; font-size: 11.5px; font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  background: var(--line);
+}
+.cal-day.hot { color: #fff; text-shadow: 0 1px 2px rgba(0, 0, 0, .25); }
+.cal-day.zero { color: var(--faint); background: transparent; border-color: var(--line); }
+.cal-day.future { opacity: .28; cursor: default; background: transparent; border-color: transparent; }
+.cal-day.pad { visibility: hidden; }
+.cal-day.today { box-shadow: 0 0 0 2px var(--pulse); }
+.cal-day:not(.future):hover { transform: scale(1.12); z-index: 1; }
+/* The days on screen stay lit, the rest dim; a stretch being picked gets a ring. */
+.cal-months.has-sel .cal-day:not(.in):not(.pad):not(.future) { opacity: .42; }
+.cal-months.has-sel .cal-day:not(.in):hover, .cal-months .cal-day.pre { opacity: 1 !important; }
+.cal-day.pre { box-shadow: 0 0 0 2px var(--ink); z-index: 2; }
+.cal-day { transition: transform .12s, box-shadow .15s, opacity .2s; }
+.cal-months.loading .cal-day:not(.future):not(.pad) { animation: cal-wait 1.2s ease-in-out infinite alternate; }
+@keyframes cal-wait { to { opacity: .45; } }
+.cal-foot { display: flex; align-items: center; gap: 12px; padding-top: 10px; margin-top: 4px; border-top: 1px solid var(--line); }
+.cal-scale { flex: 0 0 72px; height: 8px; border-radius: 4px; overflow: hidden; background: var(--line); }
+.cal-scale i { display: block; height: 100%; background: linear-gradient(90deg, var(--river-a), var(--river-b), var(--river-c)); opacity: .85; }
+@media (max-width: 760px) {
+  .cal {
+    position: fixed; top: auto; bottom: 0; left: 0; transform: none; width: 100%;
+    max-height: 82vh; border-radius: 22px 22px 0 0;
+    padding-bottom: calc(14px + env(safe-area-inset-bottom, 0px)); animation-name: cal-rise;
+  }
+  @keyframes cal-rise { from { opacity: 0; transform: translateY(40px); } }
+  .cal-months { grid-template-columns: minmax(0, 1fr); }
+  .cal-head .eyebrow { display: none; }
+  .cal-day { font-size: 13px; border-radius: 10px; aspect-ratio: 1.35; }
+  .ranges .step { padding: 6px 7px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cal, .cal-months.loading .cal-day { animation: none; }
+  .cal-day:not(.future):hover { transform: none; }
 }

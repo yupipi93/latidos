@@ -105,6 +105,15 @@ Files under `~/.local/state/cursor-claude-relaunch/` (`CLAUDE_RELAUNCH_DIR` over
 | `requests/<pid>/<id>.json` | the script | `expect_config_dir` and `ops: [{session, titles}]` |
 | `responses/<id>.json` | extension | `results: [{session, result: reopened / ambiguous / config-not-applied / reopen-pending / error}]`; a request read after its deadline gets `expired` |
 
+**Focus from outside (0.4.0).** The heartbeat also carries `window_id` (Cursor's id of the
+window, read from `vscode.env.asExternalUri`, which appends `windowId` to an app URI),
+`uri_scheme` and `extension_id`. Opening
+`<uri_scheme>://<extension_id>/focus?session=<id>&windowId=<window_id>` makes Cursor route
+the URI to that window and bring it to the front; the extension then reveals the session's
+tab and focuses its editor group (same reveal as below). Another app can use it to open a
+chat from a link. The first URI asks once "Allow ... to open this URI?": tick "Do not ask me
+again".
+
 Finding the tab of a session: `claude-vscode.editor.open(<session>)` on an open session only
 reveals its tab, so the Claude tab that becomes active is the one. When the tab was already
 active nothing changes; then its label must match one of the session's titles (`/rename`

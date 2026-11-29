@@ -101,7 +101,9 @@ Measured on the author's Mac with `ps`, after 16 hours of service: **about 43 MB
 resident memory, **0 % CPU** between scans and about 3 % of one core on average, and a
 **45 MB** SQLite file for 107,000 calls read from 5 GB of transcripts. Files are read
 incrementally from their last byte offset, so a scan only touches the new lines. The
-animations are drawn by your browser tab, not by the service.
+animations are drawn by your browser tab, not by the service. The tab draws every display frame only while something moves fast (a spark, a hit, the
+counter rolling); at rest it draws 15 frames a second, 6 on a window that is not focused, none in a
+hidden tab.
 
 ## Let an agent install it
 
@@ -174,14 +176,15 @@ After a code change or a `config.json` change, restart the service
 | **4** | Cells | One per project, area proportional to cost; orbiting dots are its biggest tasks. Drag cells, tap one (or a ranking row) for its task list |
 | **5** | Live calls and freshness | Each new call flies as a spark into its project's cell, which pulses and shows a "+tokens · cost" tag. Cells that received tokens lately are vivid; quiet ones fade (log scale, a month to fully fade). On a phone the space runs on behind the account cards and a spark crosses the cards above them, faint while over one |
 | **6** | Accounts (optional) | One card per Claude account (5-hour and weekly use, reset time) and one for Cursor, when an accounts source is configured. Each card has an eye switch that shows or hides that account's activity everywhere on the page, its share of the range's spend as faint water in the card's colour that fills it from the bottom (with the figure small in the corner), and its login's expiry (Claude: with a Renew button when `account_logins_tool` is set) |
-| **7** | Ranges and chips | Today, 24 h, 7, 30 (default) and 90 days, all, or a dragged range (kept in the URL hash); currency, sound, theme and language chips |
+| **7** | Ranges and chips | Today, 24 h, 7, 30 (default) and 90 days, all, or any days you pick (kept in the URL hash); `‹` `›` step a picked stretch to the one before or after; currency, sound, theme and language chips |
+| | Heat calendar | The calendar chip (or `D`) opens every month of your history, each day tinted in the river's colours by what it cost. Tap a day to see only that day; drag (on a phone: hold, then drag) or shift-tap for a stretch; a week's bar or a month's title takes it whole; Yesterday, This week, Last week, This month and Last month in one tap. The header adds up the days under the pointer before you choose |
 | **8** | River of time | Cost per hour or day; drag to pick a range, tap a day to zoom in |
 | **9** | Moments | Record day, busiest hour and top sessions, tagged on the river |
 | | Project sheet | A project's tasks by cost or by most recent, live rows flashing as calls arrive; the dot of the task with the last activity blinks (hover it for when) |
 | | Sound (optional) | The speaker chip (or `S`) rings a soft note for each spark that lands: D major pentatonic over a slow chord progression, snapped to a gentle beat, high and light for small calls, low with a bass for big ones, panned to the cell. Off by default; it plays only while the tab is in view and starts with your first click or key |
 | | Ranking and models | The same numbers as a plain list |
 
-**Keys:** `1`-`6` ranges, `K` show or hide Cursor, `S` sound, `R` reload, `T` theme, `C` currency,
+**Keys:** `1`-`6` ranges, `D` calendar, `←` / `→` (or `[` / `]`) the stretch before or after, `K` show or hide Cursor, `S` sound, `R` reload, `T` theme, `C` currency,
 `Esc` close. Zoom the cells with the wheel, a pinch, `+` / `-` / `0`.
 
 The page is in English or Spanish: English by default, the flag chip in the header switches
@@ -355,9 +358,9 @@ User configuration lives in `~/.config/latidos/` (or `$XDG_CONFIG_HOME/latidos`,
 | `workspaces` | `["agent-skeleton"]` | Agent workspaces under `code_dir`: their sessions count for the repository their tools touched, and `<workspace>/projects/<repo>` counts as `<repo>` |
 | `accounts_url` | `""` (off) | Local server for the account cards. It must answer `GET /api/claude-quota` (`{"updated_at", "accounts": [{"tag", "label", "active", "plan", "session": {"percent", "resets_at"}, "weekly": {...}}]}`) and `GET /api/cursor-usage`. Only `127.0.0.1` / `localhost` is read. Without it the cards are hidden |
 | `account_colors` | `{}` | Card colour per account tag, e.g. `{"work": "#d81b4a"}` |
-| `account_logins` | `{}` | Where each account tag's Claude Code login lives: its config folder (`~/.claude-work`) or `.claude.json`; for the default `~/.claude` the file next to it (`~/.claude.json`) is used. Only the account id is read. Each call is credited to the account in its transcript (`session-owner`), sparks fly from that card, and a non-active account with calls in the last 30 min shows an "outgoing" badge. Subagent calls take their session's latest account. Empty: every call flies from the active card. The same tags label every task in a cell's sheet ("Claude · mt", with shares when a task mixes accounts) and the cell's split under its stats; a call on Bedrock or Vertex (read from the model id) or a non-Claude model shows that provider instead, an account not listed here or a call older than the owner records shows plain "Claude", and Cursor conversations show "Cursor". Bedrock and Vertex are told only when the transcript keeps the provider's model id |
+| `account_logins` | `{}` | Where each account tag's Claude Code login lives: its config folder (`~/.claude-work`) or `.claude.json`; for the default `~/.claude` the file next to it (`~/.claude.json`) is used. Only the account and organisation ids are read (one user in two organisations is two accounts; calls are stored as `<account>/<organisation>`). Each call is credited to the account in its transcript (`session-owner`), sparks fly from that card, and a non-active account with calls in the last 30 min shows an "outgoing" badge. Subagent calls take their session's latest account. Empty: every call flies from the active card. The same tags label every task in a cell's sheet ("Claude · mt", with shares when a task mixes accounts) and the cell's split under its stats; a call on Bedrock or Vertex (read from the model id) or a non-Claude model shows that provider instead, an account not listed here or a call older than the owner records shows plain "Claude", and Cursor conversations show "Cursor". Bedrock and Vertex are told only when the transcript keeps the provider's model id |
 | `account_logins_tool` | `[]` (off) | Command that reports and renews the Claude logins, as an argv prefix (`["python3", "~/latidos/accounts/claude_accounts.py"]`). It must answer `status --json` (`{"accounts": [{"tag", "state": "ok"/"soon"/"expired"/"missing"/"wrong", "expires_at", "days_left", "renewing"}]}`; anything else it prints, e-mails included, never reaches the page) and `login <tag>` (run detached after a click on Renew; `claude_accounts.py` opens claude.ai in that account's Chrome profile). Cursor's session expiry is read from Cursor's own token (`exp` only) without it |
-| `account_control` | `[]` (off) | Command that lets the account cards change the default Claude account, as an argv prefix (`["python3", "~/bin/claude-control.py"]`, `~` expanded). It must answer `state` (`{"active", "order": [tags], "accounts": [{"tag", "rank", "weight", "score", "session_room", "weekly_room", "fresh", "usable", "spent"}], "best", "auto": {"enabled"}, "activation": {"tag", "phase", "started_at", "ok", "error", "tabs"}}`), `activate <tag>` (may take minutes; it writes its progress where `state` reads it, and reports a run that died as `phase: "done"`, since Latidos treats any other phase as running) and `order <tag,tag,...>` (`{"ok", "order"}`), with one JSON object on the last line of stdout. Then a right-click (long-press on a phone) on a Claude card opens a menu to make it active or change its priority, and the cards can be dragged to reorder them. Empty: the cards only show |
+| `account_control` | `[]` (off) | Command that lets the account cards change the default Claude account, as an argv prefix (`["python3", "~/bin/claude-control.py"]`, `~` expanded). It must answer `state` (`{"active", "order": [tags], "accounts": [{"tag", "rank", "weight", "score", "session_room", "weekly_room", "fresh", "usable", "spent"}], "best", "auto": {"enabled"}, "activation": {"tag", "phase", "started_at", "ok", "error", "tabs"}}`), `activate <tag>` (may take minutes; it writes its progress where `state` reads it, and reports a run that died as `phase: "done"`, since Latidos treats any other phase as running), `order <tag,tag,...>` (`{"ok", "order"}`), `pause <tag>` (`{"ok", "paused": [tags], "active", "cursor_tabs"}`; `error: "last_account"` when it would leave none), `resume <tag>` (`{"ok", "paused": [tags]}`) and `drain <tag>` (a long run like `activate`, `kind: "drain"`), with one JSON object on the last line of stdout; `state` may add `paused`, `cursor_tabs` and `other_sessions` per account. Then a right-click (long-press on a phone) on a Claude card opens a menu to make it active, change its priority, force its Cursor tabs out now or pause it (never chosen, emptied every minute, busy tabs too, until resumed), and the cards can be dragged to reorder them. Empty: the cards only show |
 | `label` | `local.latidos` | launchd label used by `install` |
 
 A key of the wrong type (a number for `code_dir`, an object for `roots`) is ignored with a
@@ -417,8 +420,8 @@ root's resolved path. A folder reached twice (a link loop) is walked once.
   the entry); also re-read within seconds when edited by hand.
 
 The page writes only these two files, through `POST /api/rename` and `POST /api/assign`
-(and, when `account_control` is set, runs that command through `POST /api/claude-control/activate`
-and `POST /api/claude-control/order`; when `account_logins_tool` is set, `POST /api/logins/renew`;
+(and, when `account_control` is set, runs that command through `POST /api/claude-control/activate`,
+`/order`, `/pause` and `/drain`; when `account_logins_tool` is set, `POST /api/logins/renew`;
 same guards):
 JSON bodies with the `X-Latidos: 1` header (a page of another site cannot send it without
 a preflight, which the server refuses), behind the same Host guard as every request. A
@@ -490,7 +493,8 @@ clients must use the bound address or a name listed in `LATIDOS_ALLOWED_HOSTS`
 (comma-separated, with or without `:<port>`).
 
 With `account_control` set, whoever can reach the page can also switch the default Claude
-account and reorder the priority from the cards, not only read: the same trust as the
+account, reorder the priority, pause an account and end its Cursor tabs (they reopen on
+the active account) from the cards, not only read: the same trust as the
 rename and move writes. A proxy that forwards to Latidos on loopback (a tailnet or LAN
 front that rewrites the Host) extends that to every device that reaches the proxy; leave
 `account_control` empty on such a setup if those devices must only read. The same goes for

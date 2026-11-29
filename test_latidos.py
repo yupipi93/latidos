@@ -5,8 +5,11 @@ import datetime as dt
 import glob
 import http.client
 import io
+import fcntl
 import json
+import pathlib
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -35,6 +38,10 @@ for _k in [k for k in os.environ if k.startswith("LATIDO_")]:
 # Nor the other agents' files (L-182): an empty home for their readers.
 os.environ["LATIDOS_AGENTS_HOME"] = tempfile.mkdtemp(prefix="latidos-agents-")
 import latidos  # noqa: E402
+
+# Hermetic: no test reads the owner's real Claude logins (audit of 128); tests that need
+# logins patch their own.
+latidos.ACCOUNT_LOGINS = {}
 import cursor_source  # noqa: E402
 
 H = latidos.HOME
@@ -592,6 +599,199 @@ class Store(unittest.TestCase):
         # No logins configured: nothing is mapped, live events carry no account.
         self.assertEqual(latidos.account_use(self.app.con, self.app.lock), {})
         self.assertEqual(latidos.DEFAULT_SETTINGS["account_logins"], {})
+
+    def test_one_user_in_two_organisations_is_two_accounts(self):
+        # L-296: the same accountUuid in two claude.ai organisations is two subscriptions;
+        # calls are told apart by the organisation; a bare id both logins share maps to
+        # neither (audit of 127), a full key whose login has no organisation falls back.
+        logins = {}
+        for tag, org in (("max", "org-1"), ("std", "org-2")):
+            d = os.path.join(self.tmp, "acc-" + tag)
+            os.makedirs(d)
+            with open(os.path.join(d, ".claude.json"), "w") as fh:
+                json.dump({"oauthAccount": {"accountUuid": "uuid-u", "organizationUuid": org}}, fh)
+            logins[tag] = d
+        self.assertEqual(latidos.account_map(logins),
+                         {"uuid-u/org-1": "max", "uuid-u/org-2": "std", "uuid-u/": None})
+        self.assertEqual(latidos.shared_bare_ids(logins), ["uuid-u"])
+        self.assertEqual(latidos.tag_of({"uuid-x": "solo"}, "uuid-x/org-9"), "solo")
+        self.assertIsNone(latidos.tag_of({"uuid-u/org-1": "max"}, "uuid-u"))
+        # Audit of 128: with only one organisation configured, another one is no account's.
+        only_max = latidos.account_map({"max": logins["max"]})
+        self.assertEqual(only_max, {"uuid-u/org-1": "max", "uuid-u": "max", "uuid-u/": None})
+        self.assertEqual(latidos.tag_of(only_max, "uuid-u"), "max")  # before L-296: a single login
+        self.assertIsNone(latidos.tag_of(only_max, "uuid-u/org-B"))
+        # Audit of 129: a login whose file names no organisation may be any of them; with
+        # it configured, no marker hides its calls.
+        bare_d = os.path.join(self.tmp, "acc-old")
+        os.makedirs(bare_d)
+        with open(os.path.join(bare_d, ".claude.json"), "w") as fh:
+            json.dump({"oauthAccount": {"accountUuid": "uuid-u"}}, fh)
+        mixed = latidos.account_map({"max": logins["max"], "old": bare_d})
+        self.assertEqual(mixed, {"uuid-u/org-1": "max", "uuid-u": "old"})
+        self.assertEqual(latidos.tag_of(mixed, "uuid-u/org-2"), "old")
+        self.assertEqual(latidos.tag_of(mixed, "uuid-u/org-1"), "max")
+        # Audit of 130: the mixed set's bare calls are read again (some belong to max), and
+        # two login files without organisation of one account give the bare id to nobody.
+        self.assertEqual(latidos.shared_bare_ids({"max": logins["max"], "old": bare_d}), ["uuid-u"])
+        old2 = os.path.join(self.tmp, "acc-old2")
+        os.makedirs(old2)
+        with open(os.path.join(old2, ".claude.json"), "w") as fh:
+            json.dump({"oauthAccount": {"accountUuid": "uuid-u"}}, fh)
+        self.assertEqual(latidos.account_map({"old": bare_d, "old2": old2}), {})
+        self.assertEqual(latidos.bare_rule([("a", "x/o1"), ("a", "x/o2")]), {"x/o1": "a", "x/o2": "a", "x": "a", "x/": None})
+        # Audit of 131: one subscription under two tags is nobody's, not the last one's.
+        self.assertEqual(latidos.bare_rule([("a", "x/o1"), ("b", "x/o1")]), {"x/": None})
+
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with open(self.f, "w") as fh:
+            fh.write(json.dumps({"type": "session-owner", "accountUuid": "uuid-u", "sessionId": "s1"}) + "\n")
+            fh.write(assistant("m1", now, U) + "\n")
+            fh.write(json.dumps({"type": "session-owner", "accountUuid": "uuid-u",
+                                 "organizationUuid": "org-2", "sessionId": "s1"}) + "\n")
+            fh.write(assistant("m2", now, U) + "\n")
+            fh.write(json.dumps({"type": "session-owner", "accountUuid": "uuid-u",
+                                 "organizationUuid": "org-1", "sessionId": "s1"}) + "\n")
+            fh.write(assistant("m3", now, U) + "\n")
+        with unittest.mock.patch.object(latidos, "ACCOUNT_LOGINS", logins):
+            self.app.ingestor.scan()
+            got = dict(self.app.con.execute("SELECT msg_id, account FROM calls"))
+            self.assertEqual(got, {"m1": "uuid-u", "m2": "uuid-u/org-2", "m3": "uuid-u/org-1"})
+            ids = latidos.account_map()
+            self.assertEqual([latidos.call_origin("claude-opus-4", got[m], ids) for m in ("m1", "m2", "m3")],
+                             ["claude", "acct:std", "acct:max"])
+
+    def test_quota_resume_keeps_the_same_rule(self):
+        # Audit of 131: quota resume's account_uuids is a copy of bare_rule; every set of
+        # one to three logins gives the same map.
+        import importlib.util
+        import itertools
+        spec = importlib.util.spec_from_file_location(
+            "cqr_parity_t", os.path.join(os.path.dirname(os.path.abspath(__file__)), "accounts", "claude-quota-resume.py"))
+        cqr = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cqr)
+        ids = ["A", "A/o1", "A/o2", "B", "B/o1"]
+        for n in (1, 2, 3):
+            for combo in itertools.product(ids, repeat=n):
+                accs, pairs = [], []
+                home = tempfile.mkdtemp(dir=self.tmp)
+                for k, uid in enumerate(combo):
+                    d = os.path.join(home, "c%d" % k)
+                    os.makedirs(d)
+                    oa = {"accountUuid": uid.split("/")[0]}
+                    if "/" in uid:
+                        oa["organizationUuid"] = uid.split("/")[1]
+                    with open(os.path.join(d, ".claude.json"), "w") as fh:
+                        json.dump({"oauthAccount": oa}, fh)
+                    accs.append(unittest.mock.Mock(tag="t%d" % k, default=False, dir=pathlib.Path(d)))
+                    pairs.append(("t%d" % k, uid))
+                with unittest.mock.patch.object(cqr.CFG, "accounts", accs):
+                    self.assertEqual(cqr.account_uuids(), latidos.bare_rule(pairs), combo)
+
+    def test_bare_ids_two_logins_share_are_read_again(self):
+        # Audit of 127: calls stored with the bare id before L-296 are re-read once when
+        # a second organisation of the same user is configured, so each gets its own key.
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with open(self.f, "w") as fh:
+            fh.write(json.dumps({"type": "session-owner", "accountUuid": "uuid-u",
+                                 "organizationUuid": "org-2", "sessionId": "s1"}) + "\n")
+            fh.write(assistant("m1", now, U) + "\n")
+        self.app.ingestor.scan()
+        with self.app.lock:  # as an old release stored it
+            self.app.con.execute("UPDATE calls SET account = 'uuid-u'")
+            self.app.con.execute("UPDATE sessions SET account = 'uuid-u'")
+            self.app.con.execute("UPDATE files SET owner = 'uuid-u'")
+            self.app.con.commit()
+        logins = {}
+        for tag, org in (("max", "org-1"), ("std", "org-2")):
+            d = os.path.join(self.tmp, "acc-" + tag)
+            os.makedirs(d)
+            with open(os.path.join(d, ".claude.json"), "w") as fh:
+                json.dump({"oauthAccount": {"accountUuid": "uuid-u", "organizationUuid": org}}, fh)
+            logins[tag] = d
+        with unittest.mock.patch.object(latidos, "ACCOUNT_LOGINS", logins):
+            latidos.connect(os.environ["LATIDOS_DB"]).close()
+            self.app.ingestor.scan()
+            self.assertEqual(self.app.con.execute("SELECT account FROM calls").fetchone()[0], "uuid-u/org-2")
+            self.assertEqual(self.app.con.execute("SELECT COUNT(*) FROM calls").fetchone()[0], 1)
+            # Once: a later connect leaves the calls alone.
+            with self.app.lock:
+                self.app.con.execute("UPDATE calls SET account = 'uuid-u'")
+                self.app.con.commit()
+            latidos.connect(os.environ["LATIDOS_DB"]).close()
+            self.assertEqual(self.app.con.execute("SELECT account FROM calls").fetchone()[0], "uuid-u")
+
+    def test_org_reread_waits_for_a_running_scan(self):
+        # Audit of 129: with the scan lock held (a scan in another process) the re-read is
+        # left for a later connect, unmarked.
+        logins = {}
+        for tag, org in (("max", "org-1"), ("std", "org-2")):
+            d = os.path.join(self.tmp, "acc-" + tag)
+            os.makedirs(d)
+            with open(os.path.join(d, ".claude.json"), "w") as fh:
+                json.dump({"oauthAccount": {"accountUuid": "uuid-u", "organizationUuid": org}}, fh)
+            logins[tag] = d
+        db = os.environ["LATIDOS_DB"]
+        with unittest.mock.patch.object(latidos, "ACCOUNT_LOGINS", logins):
+            with open(db + ".scan.lock", "w") as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                latidos.connect(db).close()
+                fcntl.flock(held, fcntl.LOCK_UN)
+            mark = "SELECT COUNT(*) FROM meta WHERE k = 'org_keys_reread'"
+            self.assertEqual(self.app.con.execute(mark).fetchone()[0], 0)
+            # The next scan (no restart) runs it (audit of 130).
+            self.app.ingestor.scan()
+            self.assertEqual(self.app.con.execute(mark).fetchone()[0], 1)
+        # A failing re-read never stops the ingest (audit of 131).
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with open(self.f, "w") as fh:
+            fh.write(assistant("m1", now, U) + "\n")
+        with unittest.mock.patch.object(latidos, "shared_bare_ids", side_effect=TypeError("boom")), \
+                unittest.mock.patch("sys.stderr", new=io.StringIO()):
+            self.app.ingestor.scan()
+        self.assertEqual(self.app.con.execute("SELECT COUNT(*) FROM calls").fetchone()[0], 1)
+
+    def test_org_reread_keeps_gone_files_and_upgrades_subagents(self):
+        # Audit of 128: nothing is cleared (a call whose transcript is gone keeps its bare
+        # id), a subagent file is read again and upgraded too, and no live event is sent.
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with open(self.f, "w") as fh:
+            fh.write(json.dumps({"type": "session-owner", "accountUuid": "uuid-u",
+                                 "organizationUuid": "org-2", "sessionId": "s1"}) + "\n")
+            fh.write(assistant("m1", now, U) + "\n")
+        sub = os.path.join(self.root, "s1", "subagents")
+        os.makedirs(sub)
+        sfile = os.path.join(sub, "agent-x.jsonl")
+        with open(sfile, "w") as fh:
+            fh.write(assistant("m2", now, U) + "\n")
+        gone = os.path.join(self.root, "s9.jsonl")
+        with open(gone, "w") as fh:
+            fh.write(json.dumps({"type": "session-owner", "accountUuid": "uuid-u", "sessionId": "s9"}) + "\n")
+            fh.write(assistant("m9", now, U).replace('"s1"', '"s9"') + "\n")
+        self.app.ingestor.scan()
+        os.remove(gone)
+        with self.app.lock:
+            self.app.con.execute("UPDATE calls SET account = 'uuid-u'")
+            self.app.con.execute("UPDATE sessions SET account = 'uuid-u'")
+            self.app.con.commit()
+        logins = {}
+        for tag, org in (("max", "org-1"), ("std", "org-2")):
+            d = os.path.join(self.tmp, "acc-" + tag)
+            os.makedirs(d)
+            with open(os.path.join(d, ".claude.json"), "w") as fh:
+                json.dump({"oauthAccount": {"accountUuid": "uuid-u", "organizationUuid": org}}, fh)
+            logins[tag] = d
+        before = len(self.app.ingestor.recent)
+        os.utime(sfile, (time.time() - 60, time.time() - 60))  # the subagent is read first
+        with unittest.mock.patch.object(latidos, "ACCOUNT_LOGINS", logins):
+            latidos.connect(os.environ["LATIDOS_DB"]).close()
+            self.app.ingestor.scan()
+            got = dict(self.app.con.execute("SELECT msg_id, account FROM calls"))
+        self.assertEqual(got["m1"], "uuid-u/org-2")
+        self.assertEqual(got["m2"], "uuid-u/org-2")
+        self.assertEqual(got["m9"], "uuid-u", "a gone transcript keeps its bare id")
+        self.assertEqual(len(got), 3)
+        self.assertEqual(len(self.app.ingestor.recent), before, "no live events from the re-read")
 
     def test_subagent_read_before_its_session_takes_its_account(self):
         # Audit of 64: a subagent file is usually older than its session's file, so it is
@@ -2083,7 +2283,7 @@ class AccountControlTest(unittest.TestCase):
         self.assertIsNone(ctl.state()["launch"], "nothing launched yet")
         r = ctl.activate("home")
         out = ctl.state(fresh=True)
-        self.assertEqual(out["launch"], {"started_ms": r["started_ms"], "tag": "home", "pending": True, "failed": False})
+        self.assertEqual(out["launch"], {"started_ms": r["started_ms"], "tag": "home", "kind": "activate", "pending": True, "failed": False})
         ctl.started -= ctl.LAUNCH_WAIT_S + 1  # the command never wrote its start
         ctl.at = 0
         out = ctl.state()
@@ -2165,6 +2365,95 @@ class AccountControlTest(unittest.TestCase):
         out = ctl.state(fresh=True)
         self.assertEqual(out["error_code"], "control_failed")
         self.assertEqual(out["active"], "work", "last good state kept")
+
+
+class PauseControlTest(unittest.TestCase):
+    """L-280: pause, resume and drain through the account control (no real command)."""
+
+    def make(self, answer):
+        calls, spawned = [], []
+        st = {"active": "work", "order": ["work", "home", "spare"],
+              "accounts": [{"tag": "work"}, {"tag": "home"}, {"tag": "spare"}],
+              "activation": {"phase": "done", "started_at": "2020-01-01T00:00:00+00:00"}}
+
+        def runner(args, timeout):
+            calls.append(args[2:])
+            data = st if args[2] == "state" else answer
+            return types.SimpleNamespace(returncode=0 if data.get("ok", True) else 1, stdout=json.dumps(data) + "\n")
+
+        ctl = latidos.AccountControl({"account_control": ["python3", "ctl.py"]}, runner=runner,
+                                     spawner=lambda args: spawned.append(args[2:]))
+        return ctl, calls, spawned, st
+
+    def test_pause_with_tabs_starts_a_drain(self):
+        ctl, calls, spawned, _ = self.make({"ok": True, "paused": ["home"], "active": False, "cursor_tabs": 2})
+        r = ctl.pause("home", True)
+        self.assertEqual(r["paused"], ["home"])
+        self.assertTrue(r["drain"]["started"])
+        self.assertIn(["pause", "home"], calls)
+        self.assertEqual(spawned, [["drain", "home"]])
+
+    def test_pause_without_tabs_moves_nothing(self):
+        ctl, _, spawned, _ = self.make({"ok": True, "paused": ["home"], "active": False, "cursor_tabs": 0})
+        self.assertIsNone(ctl.pause("home", True)["drain"])
+        self.assertEqual(spawned, [])
+
+    def test_pause_of_the_active_account_drains_it(self):
+        ctl, _, spawned, _ = self.make({"ok": True, "paused": ["work"], "active": True, "cursor_tabs": 0})
+        ctl.pause("work", True)
+        self.assertEqual(spawned, [["drain", "work"]])
+
+    def test_pause_while_busy_leaves_the_drain_to_the_tick(self):
+        ctl, _, spawned, st = self.make({"ok": True, "paused": ["home"], "active": False, "cursor_tabs": 1})
+        st["activation"] = {"tag": "spare", "phase": "moving", "started_at": dt.datetime.now(dt.timezone.utc).isoformat()}
+        r = ctl.pause("home", True)
+        self.assertEqual(r["drain"], {"started": False, "error_code": "busy"})
+        self.assertEqual(spawned, [])
+
+    def test_resume(self):
+        ctl, calls, spawned, _ = self.make({"ok": True, "paused": []})
+        self.assertEqual(ctl.pause("home", False)["paused"], [])
+        self.assertIn(["resume", "home"], calls)
+        self.assertEqual(spawned, [])
+
+    def test_last_account_is_refused_with_a_code(self):
+        ctl, _, _, _ = self.make({"ok": False, "error": "last_account"})
+        with self.assertRaises(latidos.ControlRefused) as cm:
+            ctl.pause("home", True)
+        self.assertEqual(cm.exception.code, "last_account")
+
+    def test_bad_input(self):
+        ctl, calls, _, _ = self.make({"ok": True})
+        for tag, on in (("nope", True), ("home", "yes"), ("../x", True), (None, False)):
+            with self.assertRaises(ValueError):
+                ctl.pause(tag, on)
+        with self.assertRaises(ValueError):
+            ctl.drain("nope")
+        with self.assertRaises(PermissionError):
+            latidos.AccountControl({}).pause("home", True)
+
+    def test_drain_spawns_once(self):
+        ctl, _, spawned, _ = self.make({"ok": True})
+        self.assertTrue(ctl.drain("home")["started"])
+        with self.assertRaises(latidos.ControlBusy) as cm:
+            ctl.activate("spare")
+        self.assertEqual((cm.exception.tag, cm.exception.kind), ("home", "drain"), "the page names the drain (audit of 113)")
+        self.assertEqual(ctl.state()["launch"]["kind"], "drain", "other pages name it too (audit of 115)")
+        self.assertEqual(spawned, [["drain", "home"]])
+
+    def test_a_failed_spawn_keeps_the_pause_answer(self):
+        # Audit of 116: the pause was saved but the page heard "not saved".
+        ctl, _, _, _ = self.make({"ok": True, "paused": ["home"], "active": True, "cursor_tabs": 1})
+        def boom(args):
+            raise OSError("no fork")
+        ctl.spawn = boom
+        r = ctl.pause("home", True)
+        self.assertEqual((r["ok"], r["drain"]["error_code"]), (True, "spawn_failed"))
+
+    def test_unknown_tab_count_still_drains(self):
+        ctl, _, spawned, _ = self.make({"ok": True, "paused": ["home"], "active": False, "cursor_tabs": None})
+        ctl.pause("home", True)
+        self.assertEqual(spawned, [["drain", "home"]])
 
 
 class Http(unittest.TestCase):
@@ -2250,6 +2539,16 @@ class Http(unittest.TestCase):
             def order(self, order):
                 calls.append(("order", order))
                 return {"ok": True, "order": order}
+
+            def pause(self, tag, on):
+                calls.append(("pause", tag, on))
+                if tag == "work":
+                    raise latidos.ControlRefused("last", "last_account")
+                return {"ok": True, "tag": tag, "paused": [tag] if on else [], "drain": None}
+
+            def drain(self, tag):
+                calls.append(("drain", tag))
+                return {"ok": True, "tag": tag, "started": True}
         self.app.control = Fake()
         try:
             st, _, _, b = self.req("/api/claude-control?fresh=1")
@@ -2263,6 +2562,12 @@ class Http(unittest.TestCase):
             self.assertEqual((st, json.loads(b)["tag"]), (409, "spare"))
             st, b = self.post("/api/claude-control/order", {"order": ["home", "work"]})
             self.assertEqual((st, json.loads(b)["order"]), (200, ["home", "work"]))
+            st, b = self.post("/api/claude-control/pause", {"tag": "home", "paused": True})
+            self.assertEqual((st, json.loads(b)["paused"]), (200, ["home"]))
+            st, b = self.post("/api/claude-control/pause", {"tag": "work", "paused": True})
+            self.assertEqual((st, json.loads(b)["error_code"]), (409, "last_account"))
+            self.assertEqual(self.post("/api/claude-control/drain", {"tag": "home"})[0], 202)
+            self.assertEqual(self.post("/api/claude-control/drain", {"tag": "home"}, {"X-Latidos": None})[0], 403)
             self.assertEqual(self.req("/api/claude-control/activate", method="OPTIONS")[0], 405)
         finally:
             self.app.control = saved
@@ -2995,6 +3300,50 @@ class PhoneField(unittest.TestCase):
         """Audit of 97: a stale mouse entry turned the next press into a two-pointer pinch."""
         self.assertIn('if (e.pointerType === "mouse" && !drag && !pan) delete touches[e.pointerId];', self.js)
         self.assertIn(".t-title[data-tip]:hover::after", self.css)
+
+
+class IdleGpu(unittest.TestCase):
+    """L-288: the page at rest cost 118 % of Chrome's GPU process on a 5K screen."""
+
+    def setUp(self):
+        with open(os.path.join(HERE, "web", "app.js")) as fh:
+            self.js = fh.read()
+        with open(os.path.join(HERE, "web", "app.css")) as fh:
+            self.css = fh.read()
+
+    def keyframes(self, name):
+        start = self.css.find("@keyframes %s {" % name)
+        self.assertGreaterEqual(start, 0, name)
+        i = self.css.index("{", start)
+        depth = 0
+        for j in range(i, len(self.css)):
+            depth += {"{": 1, "}": -1}.get(self.css[j], 0)
+            if depth == 0:
+                return self.css[i + 1:j]
+        self.fail(name)
+
+    def test_animations_running_at_rest_are_composited(self):
+        # Box-shadow, margin, bottom or mask-position repaint (or re-lay out) every frame.
+        for name in ("beat", "beat-ring", "q-wave", "q-wave-back", "q-bub", "bob", "drift"):
+            body = self.keyframes(name)
+            for prop in ("box-shadow", "margin", "bottom", "mask-position", "top:", "left:"):
+                self.assertNotIn(prop, body, "%s animates %s" % (name, prop))
+
+    def test_frames_are_governed(self):
+        self.assertIn("F.frameGap({ busy: busy, focused: document.hasFocus(), hidden: document.hidden })", self.js)
+        self.assertNotIn("requestAnimationFrame(loop);\n})();", self.js)  # no endless loop at boot
+        self.assertNotIn("}, 50);", self.js)  # the player timer runs only while calls wait
+        # Events wake the loop at once.
+        for hook in ("function spark(ev) {\n      wake();", "nextBeat = Math.min(nextBeat, Date.now() + 60); wake(); }"):
+            self.assertIn(hook, self.js)
+
+    def test_glass_only_over_the_cells(self):
+        bar = re.search(r"\.ranges \{[^}]*\}", self.css).group(0)
+        self.assertNotIn("backdrop-filter", bar)
+        chip = re.search(r"\n\.chip \{[^}]*\}", self.css).group(0)
+        self.assertNotIn("backdrop-filter", chip)
+        self.assertIn("backdrop-filter", re.search(r"\.zoom-chip \{[^}]*\}", self.css).group(0))
+        self.assertIn("backdrop-filter", re.search(r"\n\.label \{[^}]*\}", self.css).group(0))
 
 
 class Js(unittest.TestCase):
@@ -4382,6 +4731,15 @@ class AgentAudit104(AgentFixtures, unittest.TestCase):
         h = self.hub("aider", roots=[os.path.join(self.home, "code")])
         self.assertEqual(h.scan(), 2)
         self.assertEqual(h.progress["aider"]["skipped"], 0)
+
+
+class RestTimerTest(unittest.TestCase):
+    """L-290: the rest timer counts from the frame start and wakes half a frame early."""
+
+    def test_rest_timer_lands_on_the_wanted_refresh(self):
+        js = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "web", "app.js")).read()
+        self.assertIn("schedule(busy || wokeInLoop || t - lastInput < 1200, t);", js)
+        self.assertIn("(t || performance.now()) + gap - 4 - performance.now()", js)
 
 
 if __name__ == "__main__":

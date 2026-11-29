@@ -20,7 +20,7 @@
   Cursor's usage API with the user's own session, which is never stored, logged or
   returned. Keep it bound to 127.0.0.1 with the Host check, GET and HEAD, plus the page
   writes (POST, JSON, `X-Latidos: 1`): rename, assign and, when the user configured
-  `account_control`, the two calls that run that command. Latidos never changes an
+  `account_control`, the calls that run that command (activate, order, pause, drain). Latidos never changes an
   account by itself.
 - No real data in the repo: tests, fixtures, docs and screenshots use synthetic values
   (`DEMO-123`, `repo-x`, invented people, example.com). Real ticket boards, project

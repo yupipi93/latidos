@@ -8,7 +8,9 @@
 -- expired, is missing or holds another user's login, grey when it could not check. The menu lists
 -- each account with its expiry date (click: renew it in its Chrome profile), the warm-up of the day,
 -- "Renovar las caducadas", "Renovar todas" and "Comprobar ahora". From notify_days before expiry a
--- macOS notification per account and day offers the renewal. Status comes from
+-- macOS notification per account and day offers the renewal. Cursor's logins (CLI and editor,
+-- `cursor` in the status) get their own lines: the CLI one renews in the configured Chrome
+-- profile; the editor one brings that profile to the front and opens Cursor for its Log in. Status comes from
 -- `claude_accounts.py status --json` every 5 minutes, on wake and on demand. Globals keep objects alive.
 
 local HOME = os.getenv("HOME")
@@ -73,7 +75,10 @@ end
 local function overall(data)
     if not data then return "unknown", nil end
     local worst, minDays = "ok", nil
-    for _, a in ipairs(data.accounts or {}) do
+    local rows = {}
+    for _, a in ipairs(data.accounts or {}) do table.insert(rows, a) end
+    for _, a in ipairs(data.cursor or {}) do table.insert(rows, a) end
+    for _, a in ipairs(rows) do
         local c = colorOf(a.state)
         if c == "bad" then worst = "bad"
         elseif c == "soon" and worst ~= "bad" then worst = "soon"
@@ -89,7 +94,7 @@ local function render()
     local title = "✳︎"
     if state == "bad" then title = "✳︎!" elseif state == "soon" then title = "✳︎" .. daysText(minDays):gsub(" ", "") end
     M.menu:setTitle(hs.styledtext.new(title, { color = COLORS[state], font = { name = ".AppleSystemUIFont", size = 14 } }))
-    local tip = "Claude: " .. ({ ok = "logins al día", soon = "un login caduca pronto", bad = "hay logins caducados", unknown = "sin comprobar" })[state]
+    local tip = "Claude y Cursor: " .. ({ ok = "logins al día", soon = "un login caduca pronto", bad = "hay logins caducados", unknown = "sin comprobar" })[state]
     if M.error then tip = tip .. "\n" .. M.error end
     M.menu:setTooltip(tip)
 end
@@ -116,15 +121,18 @@ local function notifyDue(data)
     local within = (data.settings and data.settings.notify_days) or 2
     local today = os.date("%Y-%m-%d")
     local sent = hs.settings.get("claudeAccounts.notified") or {}
-    for _, a in ipairs(data.accounts or {}) do
+    local rows = {}
+    for _, a in ipairs(data.accounts or {}) do table.insert(rows, a) end
+    for _, a in ipairs(data.cursor or {}) do table.insert(rows, a) end
+    for _, a in ipairs(rows) do
         local due = BAD[a.state] or (a.days_left and a.days_left <= within)
         if due and sent[a.tag] ~= today and not a.renewing then
             sent[a.tag] = today
             local text = BAD[a.state] and (a.detail ~= "" and a.detail or a.state)
                 or ("caduca " .. dateText(a.expires_at) .. " (" .. daysText(a.days_left) .. ")")
             hs.notify.new(function() M.login({ a.tag }, a.label) end, {
-                title = "Claude · " .. a.label,
-                informativeText = text .. ". Clic para renovar en Chrome.",
+                title = (a.tag:match("^cursor") and "" or "Claude · ") .. a.label,
+                informativeText = text .. (a.tag == "cursor-ide" and ". Clic: abre Cursor y pulsa Log in." or ". Clic para renovar en Chrome."),
                 hasActionButton = true, actionButtonTitle = "Renovar", withdrawAfter = 0,
             }):send()
         end
@@ -174,25 +182,26 @@ end
 function M.login(args, what)
     for _, t in ipairs(args) do
         if M.renewing[t] then
-            hs.alert.show("Claude: ya hay una renovación de " .. what .. " abierta")
+            hs.alert.show("Ya hay una renovación de " .. what .. " abierta")
             return
         end
     end
     for _, t in ipairs(args) do M.renewing[t] = true end
-    hs.alert.show("Claude: renovando " .. what .. " (se abre Chrome, pulsa Autorizar)")
+    hs.alert.show(args[1] == "cursor-ide" and "Cursor IDE: Chrome correcto al frente; pulsa Log in en Cursor"
+        or ("Renovando " .. what .. " (se abre Chrome, pulsa Autorizar)"))
     local started = runTool({ "login", table.unpack(args) }, function(code, out, err)
         for _, t in ipairs(args) do M.renewing[t] = nil end
         -- the tool prints one line per account ("Work: renovada") or "nada que renovar"
         local result = out:gsub("%s+$", "")
         if result == "" then result = (err:gsub("%s+$", "")):sub(1, 200) end
         if result == "" then result = "terminó con código " .. tostring(code) end
-        local head = ({ [0] = "Claude", [2] = "Claude: ¡usuario equivocado!" })[code] or "Claude: no todo salió bien"
+        local head = ({ [0] = "Logins", [2] = "Logins: ¡usuario equivocado!" })[code] or "Logins: no todo salió bien"
         hs.alert.show(head .. "\n" .. result, code == 0 and 3 or 6)
         M.refresh()
     end)
     if not started then
         for _, t in ipairs(args) do M.renewing[t] = nil end
-        hs.alert.show("Claude: no se pudo lanzar " .. PYTHON)
+        hs.alert.show("Logins: no se pudo lanzar " .. PYTHON)
     end
 end
 
@@ -207,7 +216,7 @@ end
 
 local function menuItems()
     local items = {}
-    local header = "Claude · logins"
+    local header = "Claude y Cursor · logins"
     if M.busy then header = header .. " · comprobando…"
     elseif M.error and M.updated then header = header .. " · error, último OK " .. M.updated
     elseif M.updated then header = header .. " · " .. M.updated end
@@ -217,26 +226,43 @@ local function menuItems()
     local data = M.last or { accounts = {} }
     local due = 0
     local warm = {}
-    for _, a in ipairs(data.accounts) do
+    local function row(a)
         local renewing = a.renewing or M.renewing[a.tag]
         local text
         if BAD[a.state] then
             text = a.label .. "  ·  " .. (a.detail ~= "" and a.detail or a.state) .. "  ·  renovar"
-            due = due + 1
+            if a.tag ~= "cursor-ide" then due = due + 1 end
         elseif a.expires_at then
             text = a.label .. "  ·  caduca " .. dateText(a.expires_at) .. "  (" .. daysText(a.days_left) .. ")"
         else
             text = a.label .. "  ·  " .. (a.detail ~= "" and a.detail or a.state)
         end
         if renewing then text = text .. "  ·  renovando…" end
+        local hint = "\nClic: renovar el login en Chrome (perfil de " .. a.label .. ")"
+        if a.tag == "cursor-ide" then hint = "\nClic: Chrome correcto al frente y Cursor abierto; pulsa Log in en Cursor"
+        elseif a.tag == "cursor-cli" then hint = "\nClic: cursor-agent login, el enlace se abre en el Chrome configurado" end
+        local who = (a.email ~= "" and a.email) or a.login_email or ""
+        if type(a.org) == "string" and a.org ~= "" then
+            who = who .. " · org " .. a.org
+            if type(a.org_id) == "string" and a.org_id ~= "" and type(a.login_org_id) == "string"
+                and a.login_org_id ~= "" and string.lower(a.login_org_id) ~= string.lower(a.org_id) then
+                hint = "\nOrg del login actual: " .. a.login_org .. hint
+            end
+        end
         table.insert(items, {
             title = hs.styledtext.new("● ", { color = COLORS[colorOf(a.state)] }) .. hs.styledtext.new(text),
-            tooltip = a.email .. (a.login_email and a.login_email ~= a.email and ("\nLogin actual: " .. a.login_email) or "")
-                .. "\nClic: renovar el login en Chrome (perfil de " .. a.label .. ")",
+            tooltip = who .. (a.login_email and a.login_email ~= (a.email ~= "" and a.email or a.login_email) and ("\nLogin actual: " .. a.login_email) or "") .. hint,
             fn = function() M.login({ a.tag }, a.label) end,
             disabled = renewing and true or false,
         })
+    end
+    for _, a in ipairs(data.accounts) do
+        row(a)
         table.insert(warm, a.tag .. " " .. warmText(a.warmup))
+    end
+    if data.cursor and #data.cursor > 0 then
+        table.insert(items, { title = "-" })
+        for _, a in ipairs(data.cursor) do row(a) end
     end
     if #warm > 0 then
         table.insert(items, { title = "-" })

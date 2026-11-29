@@ -390,7 +390,162 @@
     return 10 * (1 + Math.floor(j / 3)) * Math.pow(1 - k, 3);
   }
 
-  var api = { setLang: I.setLang, lang: I.getLang, t: I.t, count: count, groupSep: groupSep, month: month,
+  // Frame governor (L-288): how long the page waits before drawing its next frame. With
+  // glass panels on screen every drawn frame re-blurs all of them, so frames cost GPU in
+  // proportion to how many there are. While something moves fast (a spark, a hit, the
+  // counter rolling, a drag, the pointer at work) every display frame is drawn; at rest the
+  // gentle motion (wobble, drift, the ECG sweep) runs at CALM_FPS, and on a window that is
+  // not focused (a second screen) at BLUR_FPS, never frozen. A hidden tab draws nothing.
+  // Returns milliseconds: 0 = the next display frame, Infinity = wait for a wake-up.
+  var CALM_FPS = 30, BLUR_FPS = 6;
+  function frameGap(o) {
+    if (o.hidden) return Infinity;
+    if (o.busy) return 0;
+    return 1000 / (o.focused ? api.CALM_FPS : api.BLUR_FPS);
+  }
+  // A long gap between frames is simulated in slices of at most `max` ms, so the physics
+  // (tuned per 16.7 ms and capped at 3 frames per step) runs at the same speed at any rate.
+  function slices(dt, max) {
+    var out = [];
+    dt = Math.max(0, Math.min(dt, 1000));  // a tab coming back does not replay its absence
+    while (dt > max) { out.push(max); dt -= max; }
+    if (dt > 0 || !out.length) out.push(dt);
+    return out;
+  }
+
+  // ----- Days and stretches (L-302): local calendar days, DST safe (setDate, never +24 h).
+  function dayStart(ms) { var d = new Date(ms); d.setHours(0, 0, 0, 0); return d.getTime(); }
+  // A day start stays a day start: where clocks jump at midnight (Chile, Paraguay, Cuba)
+  // that day starts at 01:00, and setDate would carry the 01:00 to every other day.
+  function addDays(ms, n) {
+    var mid = isMidnight(ms), d = new Date(ms);
+    d.setDate(d.getDate() + n);
+    return mid ? dayStart(d.getTime()) : d.getTime();
+  }
+  function isMidnight(ms) { return dayStart(ms) === ms; }
+  // Whole days between two midnights (23 and 25 hour days round to one).
+  function dayCount(from, to) { return Math.round((to - from) / 86400000); }
+  // The whole days from day a to day b, in either order: {from, to} with `to` exclusive.
+  function daySpan(a, b) {
+    return { from: dayStart(Math.min(a, b)), to: addDays(dayStart(Math.max(a, b)), 1) };
+  }
+  // Named stretches of the calendar: yesterday, this week (Monday first), last week, this
+  // month, last month. "This" ones end tomorrow at 00:00, so today counts whole.
+  function presetDays(name, nowMs) {
+    var today = dayStart(nowMs), mon = addDays(today, -((new Date(today).getDay() + 6) % 7));
+    var first = new Date(today); first.setDate(1);
+    var m1 = first.getTime();
+    if (name === "yesterday") return { from: addDays(today, -1), to: today };
+    if (name === "week") return { from: mon, to: addDays(today, 1) };
+    if (name === "lastweek") return { from: addDays(mon, -7), to: mon };
+    if (name === "month") return { from: m1, to: addDays(today, 1) };
+    if (name === "lastmonth") { var p = new Date(m1); p.setMonth(p.getMonth() - 1); return { from: p.getTime(), to: m1 }; }
+    return null;
+  }
+  // The same stretch one length back (dir -1) or forward (+1): whole days move by whole
+  // days, anything else by its length in ms.
+  // Like addDays: a day start stays a day start where a month's 1st starts at 01:00.
+  function addMonths(ms, n) {
+    var mid = isMidnight(ms), d = new Date(ms);
+    d.setMonth(d.getMonth() + n);
+    return mid ? dayStart(d.getTime()) : d.getTime();
+  }
+  // Whole months from the 1st: {from, months} when the stretch starts on a 1st and ends on
+  // a later 1st, or on tomorrow inside the same month (this month so far); else null.
+  function monthSpan(from, to, nowMs) {
+    if (!(isMidnight(from) && isMidnight(to)) || new Date(from).getDate() !== 1) return null;
+    var k = 0, m = from;
+    while (m < to) { m = addMonths(from, ++k); if (k > 240) return null; }
+    if (m === to) return { from: from, months: k };
+    // Months so far: the last month is the current one, cut at today. The end is today
+    // or tomorrow 00:00 (picked today, or kept past midnight); a stretch from the 1st
+    // ending today at 00:00 counts as months so far too, by design (audit of 135).
+    var last = new Date(addDays(to, -1)), lastMonth = new Date(addMonths(from, k - 1));
+    if (nowMs != null && to >= dayStart(nowMs) && to <= addDays(dayStart(nowMs), 1) &&
+        last.getMonth() === lastMonth.getMonth() && last.getFullYear() === lastMonth.getFullYear()) return { from: from, months: k };
+    return null;
+  }
+  // The step the arrows take (audit of 134): the same stretch one length back or forward,
+  // never past now and never shorter. A step that would run past now ends now instead
+  // (whole days: at tomorrow 00:00) and keeps its length, so forward then back returns
+  // to the same days; a month is cut at today (this month so far). Null when forward
+  // would not move at least a day (whole days), a minute or half the length (others).
+  function stepPast(from, to, dir, nowMs) {
+    var next = stepRange(from, to, dir, nowMs);
+    var whole = isMidnight(from) && isMidnight(to);
+    var limit = whole ? addDays(dayStart(nowMs), 1) : nowMs;
+    // Months end with this month so far and keep their count (audit of 135), also when
+    // the stretch ends today at 00:00 and its plain step starts in the future (audit of 136).
+    var mo = next.to > limit ? monthSpan(from, to, nowMs) : null;
+    if (mo) {
+      var m1 = new Date(dayStart(nowMs)); m1.setDate(1);
+      var t = { from: addMonths(m1.getTime(), 1 - mo.months), to: limit };
+      return dir > 0 && t.from === from && t.to === to ? null : t;
+    }
+    if (next.to > limit) {
+      if (next.from >= nowMs) return null;
+      next = whole ? { from: addDays(limit, -Math.max(1, dayCount(next.from, next.to))), to: limit }
+        : { from: limit - (next.to - next.from), to: limit };
+    }
+    if (dir > 0 && next.from - from < (whole ? 1 : Math.max(60000, (to - from) / 2))) return null;
+    return next;
+  }
+  function stepRange(from, to, dir, nowMs) {
+    // A month (or this month so far) steps by calendar months (audit of 133).
+    var mo = monthSpan(from, to, nowMs);
+    if (mo) { var f = addMonths(from, dir * mo.months); return { from: f, to: addMonths(f, mo.months) }; }
+    if (isMidnight(from) && isMidnight(to)) {
+      var n = Math.max(1, dayCount(from, to));
+      return { from: addDays(from, dir * n), to: addDays(to, dir * n) };
+    }
+    var len = to - from;
+    return { from: from + dir * len, to: to + dir * len };
+  }
+  // One step back from a standard range: its length in whole days just before today
+  // (today and 24 h give yesterday). All history has no step.
+  var PRESET_DAYS = { hoy: 1, "24h": 1, "7d": 7, "30d": 30, "90d": 90 };
+  function presetBack(range, nowMs) {
+    var n = PRESET_DAYS[range];
+    if (!n) return null;
+    var t = dayStart(nowMs);
+    return { from: addDays(t, -n), to: t };
+  }
+  // A whole-day stretch as people say it: "Tue 24 Nov", "24 - 27 Nov", "28 Oct - 3 Nov";
+  // null when the ends are not midnights (the caller shows times then).
+  function dayLabel(from, to, nowMs) {
+    if (!(isMidnight(from) && isMidnight(to)) || to <= from) return null;
+    var last = addDays(to, -1);
+    if (last === from) return date(from, { weekday: true }, nowMs);
+    var a = new Date(from), b = new Date(last);
+    var tail = date(last, {}, nowMs);
+    if (a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth()) return a.getDate() + " – " + tail;
+    return date(from, { year: a.getFullYear() !== b.getFullYear() ? undefined : false }, nowMs) + " – " + tail;
+  }
+  // Day totals for the calendar: [{t, usd, tokens}] lists added up per day start.
+  function sumDays(lists) {
+    var by = {};
+    lists.forEach(function (l) {
+      (l || []).forEach(function (x) {
+        var o = by[x.t] || (by[x.t] = { t: x.t, usd: 0, tokens: 0 });
+        o.usd += x.usd || 0; o.tokens += x.tokens || 0;
+      });
+    });
+    return by;
+  }
+  // What a stretch of days adds up to in a day map from sumDays.
+  function spanTotal(by, from, to) {
+    var t = { usd: 0, tokens: 0, days: 0 };
+    for (var d = from; d < to; d = addDays(d, 1)) {
+      var x = by[d];
+      if (x) { t.usd += x.usd; t.tokens += x.tokens; if (x.usd > 0 || x.tokens > 0) t.days++; }
+    }
+    return t;
+  }
+
+  var api = { dayStart: dayStart, addDays: addDays, isMidnight: isMidnight, dayCount: dayCount, daySpan: daySpan,
+              presetDays: presetDays, stepRange: stepRange, stepPast: stepPast, monthSpan: monthSpan, presetBack: presetBack, dayLabel: dayLabel,
+              sumDays: sumDays, spanTotal: spanTotal,
+              frameGap: frameGap, slices: slices, CALM_FPS: CALM_FPS, BLUR_FPS: BLUR_FPS, setLang: I.setLang, lang: I.getLang, t: I.t, count: count, groupSep: groupSep, month: month,
               moneyRound: moneyRound, spinLeft: spinLeft, untilText: untilText, cursorGrowth: cursorGrowth, agentHue: agentHue, agentCount: agentCount, mergeTimeline: mergeTimeline, AGENT_HUES: AGENT_HUES, wheelStep: wheelStep, taskTitle: taskTitle, liveTasks: liveTasks, sortTasks: sortTasks, latestTask: latestTask, freshness: freshness, staleness: staleness, addOrigin: addOrigin, mainOrigins: mainOrigins, afterglow: afterglow, AFTERGLOW_MS: AFTERGLOW_MS, cursorCount: cursorCount, pace: pace, byProject: byProject, liveBubble: liveBubble, rewindSeq: rewindSeq, addExtra: addExtra, startSeq: startSeq, bootChanged: bootChanged, num: num, tokens: tokens, money: money, pct: pct, date: date, hour: hour,
               ago: ago, weekKey: weekKey, coverage: coverage, pendingExtras: pendingExtras,
               nextVersion: nextVersion, answerApplies: answerApplies, queueReset: queueReset };

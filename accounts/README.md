@@ -20,6 +20,16 @@ unset and lives in `~/.claude` (`config_dir: ""` in the config); every other acc
 its own folder (`~/.claude.<x>`). Never point the default account at a folder: its login
 would be gone.
 
+**One user in several organisations.** A claude.ai user can belong to more than one
+organisation (a seat on a different plan in each), each its own
+subscription and quota, with the same e-mail and the same `accountUuid`. Give each one its
+own account (folder, tag) and an `org_id` (`organizationUuid`, from `claude auth status`
+as `orgId`), plus an optional `org_name` for messages. Every login check then compares the
+organisation too, and Latidos keeps their calls apart (`<accountUuid>/<organizationUuid>`).
+The browser's login page takes the organisation active on claude.ai without asking:
+switch it there (avatar menu) before renewing such an account; renewal says which one and
+reports a login that landed in the other.
+
 `~/.claude-active` (config `active_file`) holds the tag of the account new chats start on.
 Your shell reads it to set `CLAUDE_CONFIG_DIR`; these tools write it last when they switch.
 
@@ -29,7 +39,7 @@ Your shell reads it to set `CLAUDE_CONFIG_DIR`; these tools write it last when t
 |---|---|
 | `accounts_config.py` | Reads the accounts config; every tool imports it |
 | `claude-auto-switch.py` | Every minute (LaunchAgent): moves the default to another account when it runs out, and rebalances by the smart hierarchy |
-| `claude-account-control.py` | `state`, `activate <tag>`, `order a,b,c`: what the Latidos cards run; `open-web [tag]` opens claude.ai in the account's Chrome profile |
+| `claude-account-control.py` | `state`, `activate <tag>`, `order a,b,c`, `pause|resume|drain <tag>`: what the Latidos cards run; `open-web [tag]` opens claude.ai in the account's Chrome profile |
 | `cursor-claude-account.py` | Switches Cursor's Claude extension live (settings, no restart), and VS Code's when it has the extension (new tabs only); `--move-open` moves open Cursor tabs (only processes under `~/.cursor/extensions`) and sends "continue" to the cut ones |
 | `claude-cursor-wrapper.sh` | The extension's process wrapper: drops `CLAUDE_CONFIG_DIR=~/.claude` so the default account keeps its login |
 | `relaunch/` | Companion Cursor extension that reopens a moved tab so it starts on the new account (`relaunch/README.md`) |
@@ -39,7 +49,26 @@ Your shell reads it to set `CLAUDE_CONFIG_DIR`; these tools write it last when t
 | `claude-with-fallback.py` | Drop-in `claude -p` for unattended jobs: starts on the active account, then the effective order, each account once; streams `stream-json` |
 | `claude-quota-resume.py` | Every 2 min (LaunchAgent): after a usage-limit reset, tells each cut chat to carry on; names the resume command for cut terminal chats |
 | `claude-quota-warmup.py` | Weekday mornings (LaunchAgent): one tiny call per account so the 5-hour windows start early |
-| `claude_accounts.py`, `menubar.lua` | Login expiry per account and one-click renewal in the account's Chrome profile; a Hammerspoon menu bar item |
+| `claude_accounts.py`, `menubar.lua` | Login expiry per account and one-click renewal in the account's Chrome profile; a Hammerspoon menu bar item. Also Cursor's two logins: `cursor-cli` renews with `cursor-agent login`, its link opened in the Chrome profile of the optional config entry `"cursor": {"chrome_profile", "email"}`; `cursor-ide` can only be renewed from Cursor, so a click brings that profile to the front and opens Cursor for its Log in. `cursor-cli` and `cursor-ide` are reserved: no account may use them as its tag |
+
+## Pausing an account
+
+A paused account (`claude-account-control.py pause <tag>`, or "Pause" in a Latidos card's
+menu) spends nothing more until it is resumed. The set lives in `claude-paused.json` next
+to the order file (`CLAUDE_ACCOUNTS_PAUSED_FILE` overrides it); at least one account stays
+unpaused.
+
+| Tool | With a paused account |
+|---|---|
+| `claude-auto-switch.py` | Never picks it (switch down or rebalance). Paused while it is the default: leaves it on the next tick for an unpaused account with free room (never paid extra usage), with no grace, cooldown or confirmation, recorded as an automatic switch (not spent); with no such account it stays and says so; with the switch disabled the tick does not leave it, but pausing it from a card (or `drain <tag>`) still switches once. Every tick, also when the switch is disabled, moves the Cursor tabs of the other paused accounts to the default (never into a paused default) with `--move-open --from <tag> --scope all` (not while the default is spent or billing extra usage; `drain` refuses then too, `default_spent`): busy and waiting tabs too, the cut ones get "continue", and a cut tab that did not carry on is notified once |
+| `claude-account-control.py` | `drain <tag>` does that move at once (refused into a paused, spent or paying default, or when the default changed by hand or the account was resumed during its quota read) (on the default account, only when paused: it switches to the best unpaused one first). `activate` on a paused account resumes it |
+| `claude-with-fallback.py` | Never tried, pinned or not; with every candidate paused the call runs anyway and logs it |
+| `claude-quota-resume.py` | Does not wake its chats: its Cursor tabs move off it instead, its terminal chats stay stopped until you close them or resume the account |
+| `claude-quota-warmup.py` | Not warmed on schedule; `-a <tag>` still warms it |
+
+Terminal chats (and VS Code tabs) cannot be moved: `state` counts them (`other_sessions`) and the card menu
+says to close them. A terminal switch to a paused account (`claude-<tag>`) is undone by
+the next tick: resume it first.
 
 ## What follows a switch
 

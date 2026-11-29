@@ -773,6 +773,54 @@ class QuotaResumeTick(unittest.TestCase):
         with mock.patch.object(cqr, "HOME", home), mock.patch.object(cqr.CFG, "accounts", accs):
             self.assertEqual(cqr.account_uuids(), {"U-LT": "lt", "U-MT": "mt"})
 
+    def test_limit_account_tells_two_organisations_apart(self):
+        # Audit of 127: mt and st are one user (one accountUuid) in two organisations.
+        home = Path(tempfile.mkdtemp(prefix="cqr-home-"))
+        accs = []
+        for tag, org in (("mt", "org-max"), ("st", "org-std"), ("lt", None)):
+            d = home / (".claude." + tag)
+            d.mkdir()
+            oa = {"accountUuid": "U-LT" if tag == "lt" else "U-SAME"}
+            if org:
+                oa["organizationUuid"] = org
+            (d / ".claude.json").write_text(json.dumps({"oauthAccount": oa}))
+            accs.append(mock.Mock(tag=tag, default=False, dir=d))
+        rows = [{"type": "session-owner", "accountUuid": "U-SAME", "organizationUuid": "org-max"},
+                {"type": "assistant", "uuid": "L"}]
+        with mock.patch.object(cqr, "HOME", home), mock.patch.object(cqr.CFG, "accounts", accs):
+            self.assertEqual(cqr.account_uuids(), {"U-SAME/org-max": "mt", "U-SAME/org-std": "st", "U-LT": "lt",
+                                                   "U-SAME/": None})
+            self.assertEqual(cqr.limit_account(rows, "L"), "mt")
+            rows[0]["organizationUuid"] = "org-std"
+            self.assertEqual(cqr.limit_account(rows, "L"), "st")
+            del rows[0]["organizationUuid"]
+            self.assertIsNone(cqr.limit_account(rows, "L"), "a bare id both share names neither")
+            self.assertEqual(cqr.limit_account([{"type": "session-owner", "accountUuid": "U-LT", "organizationUuid": "o"},
+                                                {"type": "assistant", "uuid": "L"}], "L"), "lt", "falls back to a unique bare id")
+            # Audit of 128: an organisation nobody configured is no account's, not mt's.
+            rows = [{"type": "session-owner", "accountUuid": "U-SAME", "organizationUuid": "org-other"},
+                    {"type": "assistant", "uuid": "L"}]
+            self.assertIsNone(cqr.limit_account(rows, "L"))
+        with mock.patch.object(cqr, "HOME", home), mock.patch.object(cqr.CFG, "accounts", accs[:1]):
+            self.assertIsNone(cqr.limit_account(rows, "L"), "only mt configured: still not mt")
+        # Audit of 129: a login file without organisation (an older client) may be any
+        # organisation: its limits are found through the bare id, no marker hides them.
+        old = home / ".claude.old"
+        old.mkdir()
+        (old / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "U-SAME"}}))
+        mixed = [accs[0], mock.Mock(tag="old", default=False, dir=old)]
+        with mock.patch.object(cqr, "HOME", home), mock.patch.object(cqr.CFG, "accounts", mixed):
+            self.assertEqual(cqr.account_uuids(), {"U-SAME/org-max": "mt", "U-SAME": "old"})
+            self.assertEqual(cqr.limit_account(rows, "L"), "old")
+        # Audit of 130: two login files without organisation of one account: nobody's.
+        old2 = home / ".claude.old2"
+        old2.mkdir()
+        (old2 / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "U-SAME"}}))
+        two = [mock.Mock(tag="old", default=False, dir=old), mock.Mock(tag="old2", default=False, dir=old2)]
+        with mock.patch.object(cqr, "HOME", home), mock.patch.object(cqr.CFG, "accounts", two):
+            self.assertEqual(cqr.account_uuids(), {})
+            self.assertIsNone(cqr.limit_account(rows, "L"))
+
     def test_headless_resumed_chat_hitting_the_limit_again_is_seen(self):
         # Audit of release 24: the claude -p resume writes entrypoint sdk-cli.
         root = Path(tempfile.mkdtemp(prefix="cqr-")) / "projects"

@@ -30,8 +30,32 @@
     <button type="button" data-range="30d" data-i18n="range.btn.30d">30 days</button>
     <button type="button" data-range="90d" data-i18n="range.btn.90d">90 days</button>
     <button type="button" data-range="todo" data-i18n="range.btn.todo">All</button>
+    <button type="button" id="step-back" class="step" hidden title="Previous stretch (← or [)" data-i18n-title="range.step.back" aria-label="Previous stretch" data-i18n-aria-label="range.step.back">‹</button>
     <button type="button" id="custom-range" class="custom" hidden></button>
+    <button type="button" id="step-fwd" class="step" hidden title="Next stretch (→ or ])" data-i18n-title="range.step.fwd" aria-label="Next stretch" data-i18n-aria-label="range.step.fwd">›</button>
+    <button type="button" id="cal-open" class="cal-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="cal" title="Pick days on the calendar (D)" data-i18n-title="cal.open" aria-label="Calendar" data-i18n-aria-label="cal.aria"><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><rect x="1.75" y="3" width="12.5" height="11" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M5 1.5v3M11 1.5v3M1.75 6.5h12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="10.5" cy="10.2" r="1.6" fill="currentColor"/></svg></button>
   </nav>
+  <!-- L-302: the heat calendar. Every day tinted by what it cost, in the river's colours;
+       tap a day, drag a stretch, or take a week or a month whole. -->
+  <div id="cal" class="cal card" role="dialog" aria-modal="false" aria-labelledby="cal-title" hidden>
+    <div class="cal-head">
+      <p class="eyebrow" id="cal-title" data-i18n="cal.title">Pick days</p>
+      <p class="cal-sel" id="cal-sel" aria-live="polite"></p>
+      <button type="button" class="close" id="cal-close" aria-label="Close" data-i18n-aria-label="sheet.close">✕</button>
+    </div>
+    <div class="cal-quick" role="group" aria-label="Quick stretches" data-i18n-aria-label="cal.quick.aria">
+      <button type="button" data-q="yesterday" data-i18n="cal.q.yesterday">Yesterday</button>
+      <button type="button" data-q="week" data-i18n="cal.q.week">This week</button>
+      <button type="button" data-q="lastweek" data-i18n="cal.q.lastweek">Last week</button>
+      <button type="button" data-q="month" data-i18n="cal.q.month">This month</button>
+      <button type="button" data-q="lastmonth" data-i18n="cal.q.lastmonth">Last month</button>
+    </div>
+    <div class="cal-months" id="cal-months"></div>
+    <div class="cal-foot">
+      <span class="cal-scale" aria-hidden="true"><i></i></span>
+      <p class="hint" id="cal-hint" data-i18n="cal.hint">tap a day · drag or shift-tap for a stretch · tap a week or a month to take it whole</p>
+    </div>
+  </div>
   <div class="tools">
     <button type="button" id="currency" class="chip" title="Switch main currency (C)" data-i18n-title="tools.currency">€</button>
     <button type="button" id="sound" class="chip" aria-pressed="false" data-i18n-title="tools.sound.off" data-i18n-aria-label="tools.sound">🔇</button>

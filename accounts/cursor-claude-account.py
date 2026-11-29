@@ -95,7 +95,8 @@ VSCODE_SETTINGS = Path(os.environ.get("VSCODE_USER_SETTINGS",
                                       HOME / "Library" / "Application Support" / "Code" / "User" / "settings.json"))
 
 CFG = accounts_config.CONFIG
-ACCOUNTS = {a.tag: {"dir": a.dir, "unset": a.default, "email": a.email} for a in CFG.accounts}
+ACCOUNTS = {a.tag: {"dir": a.dir, "unset": a.default, "email": a.email, "who": a.expected(), "acct": a}
+            for a in CFG.accounts}
 
 # Companion Cursor extension (accounts/relaunch): reopens a
 # tab whose process ended, so the tab starts a new process on the new account by itself.
@@ -923,7 +924,8 @@ def describe(s: dict) -> str:
     return f"pid {s['pid']}  account {s['tag']}  {s['status']:<7}  {label}"
 
 
-def auth_email(tag: str) -> str | None:
+def auth_identity(tag: str) -> tuple[str | None, str | None, str | None]:
+    """(email, orgId, orgName) of the account's login, all None when it is not logged in."""
     env = dict(os.environ)
     env.pop("CLAUDE_CONFIG_DIR", None)
     if not ACCOUNTS[tag]["unset"]:
@@ -932,8 +934,15 @@ def auth_email(tag: str) -> str | None:
         res = subprocess.run(["claude", "auth", "status"], env=env, capture_output=True, text=True, timeout=30)
         data = json.loads(res.stdout)
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
-        return None
-    return data.get("email") if data.get("loggedIn") else None
+        return None, None, None
+    if not isinstance(data, dict) or not data.get("loggedIn"):
+        return None, None, None
+    text = lambda k: data.get(k) if isinstance(data.get(k), str) and data.get(k) else None
+    return text("email"), text("orgId"), text("orgName")
+
+
+def describe_login(email: str | None, org_name: str | None) -> str:
+    return f"{email} ({org_name})" if email and org_name else (email or "nobody")
 
 
 def login_hint(tag: str) -> str:
@@ -947,11 +956,11 @@ def verify(tag: str) -> int:
     """The config dir only picks a Keychain item: what it is logged in as is a separate fact.
     A /login inside a tab (or the extension's "Switch account") can leave the other
     account's login in it, and then a switch changes nothing."""
-    email = auth_email(tag)
-    if email != ACCOUNTS[tag]["email"]:
-        print(f"❌ {tag} ({ACCOUNTS[tag]['dir']}) is logged in as {email or 'nobody'}, "
-              f"not {ACCOUNTS[tag]['email']}: switching to it changes nothing.\n"
-              f"   Fix, signing in with {ACCOUNTS[tag]['email']} in the browser: {login_hint(tag)}",
+    email, org_id, org_name = auth_identity(tag)
+    if not ACCOUNTS[tag]["acct"].login_matches(email, org_id):
+        print(f"❌ {tag} ({ACCOUNTS[tag]['dir']}) is logged in as {describe_login(email, org_name)}, "
+              f"not {ACCOUNTS[tag]['who']}: switching to it changes nothing.\n"
+              f"   Fix, signing in with {ACCOUNTS[tag]['who']} in the browser: {login_hint(tag)}",
               file=sys.stderr)
         return 1
     return 0
@@ -960,9 +969,9 @@ def verify(tag: str) -> int:
 def status() -> int:
     print(f"Cursor Claude account (settings): {configured_tag(load_settings())}")
     for tag, acc in ACCOUNTS.items():
-        email = auth_email(tag)
-        mark = "✅" if email == acc["email"] else f"❌ expected {acc['email']}, fix: {login_hint(tag)}"
-        print(f"  login {tag}: {email or 'not logged in'}  {mark}")
+        email, org_id, org_name = auth_identity(tag)
+        mark = "✅" if acc["acct"].login_matches(email, org_id) else f"❌ expected {acc['who']}, fix: {login_hint(tag)}"
+        print(f"  login {tag}: {describe_login(email, org_name) if email else 'not logged in'}  {mark}")
     sessions = live_sessions()
     if not sessions:
         print("Live extension sessions: none")
@@ -994,7 +1003,7 @@ def switch(tag: str, quiet: bool, check: bool = True) -> int:
     if stale and not quiet:
         print(f"ℹ️ Cursor: {len(stale)} open conversation(s) still on the old account; "
               "claude-cursor-move moves them (they continue with your next message)")
-    print(f"✅ Cursor on {tag} ({acc['email']}): new conversations use it, no restart")
+    print(f"✅ Cursor on {tag} ({acc['who']}): new conversations use it, no restart")
     return 0
 
 
@@ -1070,10 +1079,12 @@ def current_status(s: dict) -> str:
     return str(info.get("status", "?")) if info else s.get("status", "?")
 
 
-def move_open(scope: str, cont: str = "cut") -> int:
+def move_open(scope: str, cont: str = "cut", source: str | None = None) -> int:
     """scope: ask (asks only when some are busy or waiting), idle, or all.
     cont: cut (reopen every moved tab and send "continúa" to those whose turn was cut),
-    none (reopen, send nothing), off (only end the processes, the pre-companion way)."""
+    none (reopen, send nothing), off (only end the processes, the pre-companion way).
+    source: only the tabs of that account (L-280: a paused account is emptied with
+    `--from <tag> --scope all`)."""
     global ERROR_MAX_AGE_HOURS
     # Every call sets it from its own scope: unattended scopes judge errors by age.
     ERROR_MAX_AGE_HOURS = UNATTENDED_ERROR_MAX_AGE_HOURS if scope in UNATTENDED else None
@@ -1085,9 +1096,14 @@ def move_open(scope: str, cont: str = "cut") -> int:
     # CLAUDE_MOVE_ONLY_HOSTS (comma-separated extension host pids) limits the move to those
     # Cursor windows; the self-test uses it so it never touches the real windows.
     only = {int(h) for h in os.environ.get("CLAUDE_MOVE_ONLY_HOSTS", "").split(",") if h.strip().isdigit()}
-    stale = [s for s in live_sessions() if s["tag"] != tag and (not only or s["host"] in only)]
+    if source is not None and source == tag:
+        print(f"❌ {source} is the account Cursor uses now; switch the default account first")
+        return 1
+    stale = [s for s in live_sessions() if s["tag"] != tag and (not only or s["host"] in only)
+             and (source is None or s["tag"] == source)]
     if not stale:
-        print(f"✅ Every open Cursor conversation is already on {tag}")
+        print(f"✅ Every open Cursor conversation is already on {tag}" if source is None
+              else f"✅ No open Cursor conversation on {source}")
         return 0
     print(f"Cursor conversations still on the other account (they will continue on {tag}):")
     for s in stale:
@@ -1231,6 +1247,8 @@ def main() -> int:
                         default=os.environ.get("CLAUDE_MOVE_CONTINUE", "cut"),
                         help="with --move-open: cut (default) reopens the moved tabs and sends 'continúa' "
                              "to those whose turn was cut; none reopens only; off only ends the processes")
+    parser.add_argument("--from", dest="source", choices=sorted(ACCOUNTS),
+                        help="with --move-open: only the tabs of this account (it must not be the current one)")
     parser.add_argument("--off", action="store_true", help="remove the managed settings")
     parser.add_argument("--summary", action="store_true",
                         help="with --move-open: end with one MOVE-SUMMARY <json> line (per tab: name, session, "
@@ -1243,7 +1261,7 @@ def main() -> int:
     if args.off:
         return off()
     if args.move_open:
-        code = move_open(args.scope, args.cont)
+        code = move_open(args.scope, args.cont, args.source)
         if args.summary:
             # ASCII: a name holding U+2028 / U+0085 must not split the line (audit of
             # auto switch release 16).
