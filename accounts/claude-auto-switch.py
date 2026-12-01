@@ -27,10 +27,13 @@ and the audit notes quoted below (A-items of the backlog it was built with).
            that sent it down again within an hour of going up (6 h);
   switch   login check, Cursor's setting, shared pool, T3 Code, and ~/.claude-active
            last, so a failed step leaves the default untouched; then move the Cursor tabs
-           that are idle, run no background work of their own and either stopped on the
+           that are idle, run no background work of their own (on a tab stopped on the
+           limit only work that runs without the model counts: a background command, a
+           monitor that does more than watch, a subagent in a tool call, a workflow not
+           cut by the limit) and either stopped on the
            usage limit or have been idle for an hour (scope "safe-quiet"; a tab that
            may be in use is never closed): the cut ones get "continúa" with their
-           stopped subagents named. While Cursor tabs are on another account after an
+           stopped subagents, monitors, workflows and wakeups named. While Cursor tabs are on another account after an
            automatic switch (and no manual one since), every tick moves those that
            became so; paused while the account switched to is spent itself.
 
@@ -644,7 +647,8 @@ def switch_to(tag: str) -> tuple[bool, str]:
 
 def move_safe_tabs(scope: str = "safe-quiet") -> str:
     """Move the Cursor tabs still on another account that are idle and run no background
-    work of their own (the cut ones get "continúa"). `safe-quiet` is used on every switch
+    work of their own (on a tab stopped on the limit, only work that runs without the
+    model counts; the cut ones get "continúa"). `safe-quiet` is used on every switch
     and follow-up move: only those stopped on the usage limit or idle for an hour, so a
     tab in use is never closed. Accepted: a tab that just failed on the limit is moved
     within the minute, while the owner may be looking at it; its message is sent again by

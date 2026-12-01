@@ -60,6 +60,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -493,6 +494,292 @@ def _ms(ts: str) -> int:
         return 0
 
 
+# A Monitor runs a shell command. Only one that clearly only watches is safe to end on a
+# spent account; any other may do real work and blocks like a background command (audits
+# of 141 to 143, L-311 to L-313). A strict grammar, not a list of verbs: shell words from
+# shlex; simple commands joined by ; && || | and a while/until loop; each one a command
+# that can neither write nor run another (grep, tail, sleep, a GET curl, gh run watch...)
+# or a script named like a watcher; redirections only of stderr or to /dev/null. Anything
+# else (a subshell, $( ), <( ), if, a here-doc, an env prefix) is real work.
+READ_ONLY_CMDS = {"tail", "grep", "egrep", "fgrep", "head", "wc", "cat", "cut", "tr", "jq", "echo",
+                  "sleep", "true", "false", ":", "ls", "stat"}
+SCRIPT_RUNNERS = {"python", "python3", "node", "bash", "sh", "zsh"}
+# Python's harmless flags; a shell or node runner takes none (bash -s reads its script
+# from stdin, audit of 145).
+RUNNER_FLAGS = {"python": {"-u", "-B", "-I", "-E"}, "python3": {"-u", "-B", "-I", "-E"}}
+SCRIPT_RE = re.compile(r"\.(py|js|mjs|sh)$")
+# A watcher script path: plain characters only (no brace expansion or glob).
+SCRIPT_PATH_RE = re.compile(r"^(?!-)[A-Za-z0-9_./~-]+\.(py|js|mjs|sh)$")
+WATCH_NAME_RE = re.compile(r"watch|poll|monitor", re.I)
+REAL_WORD_RE = re.compile(
+    r"^(apply|deploy|destroy|delete|rm|mv|cp|rsync|sync|push|publish|install|upgrade|update|"
+    r"migrate|import|create|build|rollout|release|merge|commit|tag|kill|send|insert|post|put|"
+    r"patch|write|upload|set|add|remove|mark|reply|execute|exec|eval|terraform|kubectl|helm|gsutil|"
+    r"gcloud|bq|docker|psql|mysql|git|npm|pip|make|ship|fix)$", re.I)
+# Redirections that cannot change anything: stderr to a log, anything to /dev/null, 2>&1.
+# Only after a blank or a separator (a quoted word before "2>" makes it a stdout
+# redirection in bash), with a plain target (no substitution, quote or brace).
+# The stderr target must be a .log or .err file under /tmp (audit of 148: jq's stderr
+# filter wrote any content to any plain path, and bash's /dev/tcp/... sends it out).
+SAFE_REDIRECT_RE = re.compile(r"(?:(?<=[ \t\n;|&])|^)(?:2>>?[ \t]*(?:/private)?/tmp/(?![A-Za-z0-9_./-]*\.\./)"
+                              r"[A-Za-z0-9_./-]+\.(?:log|err)(?=[ \t\n;|&]|$)|"
+                              r"(?:[12&]?>>?|&>)[ \t]*/dev/null(?=[ \t\n;|&]|$)|2>&1(?=[ \t\n;|&]|$))")
+
+
+def _expands(command: str) -> bool:
+    """Whether a $, a backslash or a backtick appears outside single quotes."""
+    quote = ""
+    for ch in command:
+        if quote == "'":
+            if ch == "'":
+                quote = ""
+            continue
+        if ch in "$\\`":
+            return True
+        if ch == '"':
+            quote = "" if quote == '"' else '"'
+        elif ch == "'" and not quote:
+            quote = "'"
+    return False
+
+
+def _unquoted(command: str) -> str | None:
+    """The command's text outside quotes (quoted text dropped), or None when a quote is
+    left open. Backslash escapes outside single quotes are kept as two characters."""
+    out, quote, i = [], "", 0
+    while i < len(command):
+        ch = command[i]
+        if quote == "'":
+            if ch == "'":
+                quote = ""
+        elif quote == '"':
+            if ch == "\\":
+                i += 1
+            elif ch == '"':
+                quote = ""
+        elif ch in "'\"":
+            quote = ch
+            out.append(" ")
+        elif ch == "\\":
+            out.append(command[i:i + 2])
+            i += 1
+        else:
+            out.append(ch)
+        i += 1
+    return None if quote else "".join(out)
+CURL_FLAGS = set("sSfLkI")
+CURL_VALUE_FLAGS = {"-m", "--max-time", "--connect-timeout", "-w", "--write-out", "-H", "--header",
+                    "-A", "--user-agent", "--retry"}
+CURL_LONG = {"--silent", "--show-error", "--fail", "--location", "--insecure", "--head"}
+GH_READ = {("run", "watch"), ("run", "view"), ("run", "list"), ("pr", "checks"), ("pr", "view")}
+GH_FLAGS = {"--watch", "--exit-status", "--fail-fast", "--required", "--log", "--log-failed", "-v", "--verbose"}
+GH_VALUE_FLAGS = {"--interval", "-i", "-R", "--repo"}
+
+
+def _shell_commands(command: str) -> list[list[str]] | None:
+    """The simple commands of a one-line pipeline or loop, or None when it uses anything
+    beyond the strict grammar."""
+    # shlex reads a newline as a blank and # as a comment; bash ends a command at both
+    # (audit of 144). A newline separates commands (a line continuation is refused), and
+    # # is a plain character, so whatever follows it is checked too.
+    # Audit of 146: a blank other than space, tab or newline (NBSP, \v, \r) splits words
+    # differently in the shell; unquoted, # at a word start is a comment that can swallow a
+    # quoted newline, and braces or globs expand into options (curl {-o,x}).
+    if any(ch.isspace() and ch not in " \t\n" for ch in command):
+        return None
+    plain = _unquoted(command)
+    if plain is None or re.search(r"(?:^|[ \t\n;|&])#|[{}*?\[\]]", plain):
+        return None
+    # Audit of 147: no expansion or escape at all outside single quotes. A $ ($_, $var,
+    # $[...]) can rebuild any option or command at run time and an escaped blank or
+    # separator glues "2>" to a word; only literal text is judged.
+    if _expands(command):
+        return None
+    rest = SAFE_REDIRECT_RE.sub(" ", command.replace("\n", " ; "))
+    # Non-POSIX shlex keeps the quotes on each token, so a quoted ';' stays a word (in
+    # POSIX mode it came back as a bare ; and split the command where bash does not, audit
+    # of 148); each word is unquoted afterwards.
+    try:
+        lex = shlex.shlex(rest, posix=False, punctuation_chars=";&|<>()")
+        lex.whitespace_split = True
+        lex.commenters = ""
+        tokens = list(lex)
+    except ValueError:
+        return None
+    # Adjacent quoted parts ("tr"ap) are one word to the shell but two tokens here: the
+    # word boundaries must match a POSIX reading of the same text (audit of 149).
+    # (A line that is only a redirection runs zsh's $NULLCMD, cat by default: read-only,
+    # with stdin from /dev/null, so it is accepted; audit of 150.)
+    try:
+        posix = shlex.shlex(rest, posix=True, punctuation_chars=";&|<>()")
+        posix.whitespace_split = True
+        posix.commenters = ""
+        if len(list(posix)) != len(tokens):
+            return None
+    except ValueError:
+        return None
+    cmds, cur = [], []
+    for tok in tokens:
+        if tok in (";", "&&", "||", "|", ";;"):
+            cmds.append(cur)
+            cur = []
+        elif set(tok) <= set(";&|<>()"):
+            return None  # a redirection, a subshell or a background &
+        else:
+            try:
+                word = shlex.split(tok, comments=False, posix=True)
+            except ValueError:
+                return None
+            if len(word) != 1 or "`" in word[0] or "$(" in word[0] or "\n" in word[0]:
+                return None
+            cur.append(word[0])
+    cmds.append(cur)
+    return [c for c in cmds if c]
+
+
+def _simple_read_only(words: list[str]) -> bool:
+    while words and words[0] in ("while", "until", "do", "!"):
+        words = words[1:]
+    if not words or words == ["done"]:
+        return True
+    head, args = words[0], words[1:]
+    name = head.rsplit("/", 1)[-1]
+    if name in SCRIPT_RUNNERS:
+        if "/" in head:
+            return False  # a runner by path may be any local binary (audit of 146)
+        while args and args[0] in RUNNER_FLAGS.get(name, set()):
+            args = args[1:]
+        if not args or not SCRIPT_PATH_RE.match(args[0]):
+            return False  # inline code, stdin, a flag we do not know or not a script file
+        head, name = args[0], args[0].rsplit("/", 1)[-1]
+        return bool(WATCH_NAME_RE.search(name))
+    if SCRIPT_RE.search(name):
+        return bool(SCRIPT_PATH_RE.match(head) and WATCH_NAME_RE.search(name))
+    if "/" in head:
+        return False  # a program by path: unknown
+    if name in READ_ONLY_CMDS:
+        return True  # none of these can write or run anything without a redirection
+    if name == "curl":
+        # Only http(s): telnet:// or gopher:// stream stdin to a host (audit of 147). The
+        # URLs are the arguments the walk below does not take as a flag's value (audit of
+        # 148: "-H -o telnet://h" made the URL look like -o's value).
+        urls = []
+        i = 0
+        while i < len(args):
+            a = args[i]
+            flag, _, inline = a.partition("=")
+            if a in CURL_VALUE_FLAGS or (inline and flag in CURL_VALUE_FLAGS and flag.startswith("--")):
+                value = inline if inline else (args[i + 1] if i + 1 < len(args) else "")
+                if value.startswith("@"):
+                    return False  # a value read from a file or stdin (-H @file sends a file, audit of 147)
+                if flag in ("-w", "--write-out") and "%output" in value:
+                    return False  # curl 8.3+ writes that file; @file or @- hides it (audits of 144, 146)
+                i += 1 if inline else 2
+                continue
+            if a == "-o" or a == "--output":
+                if i + 1 >= len(args) or args[i + 1] != "/dev/null":
+                    return False
+                i += 2
+                continue
+            if a.startswith("--") and a not in CURL_LONG:
+                return False
+            if a.startswith("-") and not a.startswith("--") and not set(a[1:]) <= CURL_FLAGS:
+                return False
+            if not a.startswith("-"):
+                urls.append(a)
+            i += 1
+        return bool(urls) and all(re.match(r"https?://[^\s]", u) for u in urls)
+    if name == "gh":
+        if len(args) < 2 or (args[0], args[1]) not in GH_READ:
+            return False
+        i = 2
+        while i < len(args):
+            a = args[i]
+            if a in GH_VALUE_FLAGS:
+                i += 2
+                continue
+            if a.partition("=")[0] in GH_VALUE_FLAGS and a.startswith("--"):
+                i += 1
+                continue
+            if a.startswith("-") and a not in GH_FLAGS:
+                return False
+            if not a.startswith("-") and not a.isdigit():
+                return False  # only a run or PR number ("-v"w glued flags, audit of 149)
+            i += 1
+        return True
+    return False
+
+
+def polling_command(command: str) -> bool:
+    """A Monitor command that only watches (see READ_ONLY_CMDS): no word of it names real
+    work and every simple command fits the strict grammar."""
+    command = command or ""
+    if not command.strip():
+        return False
+    if any(REAL_WORD_RE.match(w) for w in re.split(r"[^A-Za-z0-9]+", command) if w):
+        return False
+    cmds = _shell_commands(command)
+    if not cmds:
+        return False
+    # The words as the shell sees them, quotes removed, checked again (audit of 149).
+    if any(REAL_WORD_RE.match(w) for c in cmds for word in c for w in re.split(r"[^A-Za-z0-9]+", word) if w):
+        return False
+    return all(_simple_read_only(c) for c in cmds)
+
+
+def subagent_busy(session: str, agent_id: str) -> bool:
+    """Whether a live subagent may be doing work without the model: it is not stopped on
+    the limit and is not just waiting for the model (its last entry a tool call without
+    its result, or it started background work of its own). Unknown counts as busy (L-312:
+    a subagent running an apply as a foreground command was killed with its tab)."""
+    path = transcript(session)
+    sub = path.parent / session / "subagents" / f"agent-{agent_id}.jsonl" if path else None
+    if not sub or not sub.exists():
+        return True
+    # The whole file, not the tail: an open call can be more than TAIL_BYTES behind its
+    # parallel siblings' results (audit of 144).
+    try:
+        raw = sub.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    entries = []
+    for line in raw.splitlines():
+        try:
+            e = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(e, dict) and e.get("type") in ("user", "assistant"):
+            entries.append(e)
+    if not entries:
+        return True
+    # Background work of its own, nested agents included (audit of 144).
+    if any(LAUNCH_ID_RES[k].search(raw) for k in ("Bash", "Monitor", "Agent", "Workflow")):
+        return True
+    def content(e: dict) -> list:
+        msg = e.get("message")
+        c = msg.get("content") if isinstance(msg, dict) else None
+        return c if isinstance(c, list) else []
+
+    last = entries[-1]
+    if last.get("type") == "assistant" and last.get("isApiErrorMessage"):
+        text = _text((last.get("message") or {}).get("content") if isinstance(last.get("message"), dict) else "").lower()
+        return not ("limit" in text or last.get("error") == "rate_limit")
+    # Parallel tool calls write one result entry each as they finish (audit of 143): a
+    # quick Read can land after an apply that is still running. Busy while any call of the
+    # last assistant turn has no result yet.
+    # A result always comes after its call, so over the file: open = calls - results (an
+    # interrupted call without a result only keeps the tab where it is).
+    calls: set[str] = set()
+    for e in entries:
+        for c in content(e):
+            if isinstance(c, dict) and c.get("type") == "tool_use":
+                calls.add(c.get("id"))
+        for c in content(e):
+            if isinstance(c, dict) and c.get("type") == "tool_result":
+                calls.discard(c.get("tool_use_id"))
+    return bool(calls)  # no open call: it is waiting for the model
+
+
 def _describe(name: str, inp: dict) -> str:
     what = inp.get("description") or inp.get("reason") or str(inp.get("command") or inp.get("prompt") or "")[:50]
     if name == "Workflow":
@@ -518,13 +805,13 @@ def work_in_flight(session: str, since_ms: int, now_ms: int | None = None) -> di
     that failure (it then decided what to do with the agent). Work of an earlier process died with it, and counting it would wake
     finished sessions (audits of releases 8 and 9). Without a known start nothing is
     inferred. Residual mistakes are softened by the message itself (continue_text)."""
-    out = {"pending": "", "tasks": []}
+    out = {"pending": "", "tasks": [], "real_work": []}
     path = transcript(session)
     if not path or since_ms <= 0:
         return out
     now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
     tasks: dict[str, dict] = {}      # task id -> {"desc", "alive", "soft", "expires"}
-    pending_use: dict[str, tuple[str, str]] = {}  # tool_use id -> (tool name, description)
+    pending_use: dict[str, tuple[str, str, bool]] = {}  # tool_use id -> (tool, description, real work)
     wakeup_ms = 0                    # when a ScheduleWakeup of this process would fire
     handed_back: set[str] = set()    # agents whose final report came back as a message
     last_input = None
@@ -568,7 +855,9 @@ def work_in_flight(session: str, since_ms: int, now_ms: int | None = None) -> di
                         continue  # a Monitor event: nothing ends
                     summary = (SUMMARY_RE.search(block) or SUMMARY_RE.search(block + "</summary>"))
                     summary = summary.group(1) if summary else block[:400]
-                    task = tasks.setdefault(tid.group(1), {"desc": f"tarea {tid.group(1)[:8]}"})
+                    # Unknown launch: real work until proven otherwise (L-312); a provisional
+                    # "completed" says it waits on its own background work.
+                    task = tasks.setdefault(tid.group(1), {"desc": f"tarea {tid.group(1)[:8]}", "real": True})
                     if st.group(1) == "completed" and PROVISIONAL in summary:
                         # Still running (waiting on its own work) until its final notice; the
                         # session usually ends its turn right after saying so (audit of
@@ -611,7 +900,8 @@ def work_in_flight(session: str, since_ms: int, now_ms: int | None = None) -> di
                         continue
                     name, inp = c.get("name"), c.get("input") if isinstance(c.get("input"), dict) else {}
                     if name in LAUNCH_ID_RES or name == "ScheduleWakeup":
-                        pending_use[c.get("id", "")] = (name, _describe(name, inp))
+                        pending_use[c.get("id", "")] = (name, _describe(name, inp), name == "Bash" or (
+                            name == "Monitor" and not polling_command(str(inp.get("command") or ""))))
                     if name == "TaskStop" and inp.get("task_id"):
                         tasks.setdefault(str(inp["task_id"]), {"desc": ""})["alive"] = False
                 continue
@@ -623,7 +913,7 @@ def work_in_flight(session: str, since_ms: int, now_ms: int | None = None) -> di
                 use = pending_use.pop(c.get("tool_use_id", ""), None)
                 if not use:
                     continue
-                name, desc = use
+                name, desc, real = use
                 rtext = _text(c.get("content"))
                 if name == "ScheduleWakeup":
                     m = WAKEUP_RE.search(rtext)
@@ -635,14 +925,14 @@ def work_in_flight(session: str, since_ms: int, now_ms: int | None = None) -> di
                 m = LAUNCH_ID_RES[name].search(rtext)
                 if not m:
                     continue
-                task = {"desc": desc, "alive": recent, "soft": False}
+                task = {"desc": desc, "alive": recent, "soft": False, "real": real, "kind": name}
                 if name == "Monitor":
                     exp = MONITOR_EXPIRES_RE.search(rtext)
                     task["expires"] = ts_ms + int(exp.group(1)) * 60000 if exp else 0
                 tasks[m.group(1)] = task
             r = RESUMED_RE.search(text)
             if r and recent:
-                task = tasks.setdefault(r.group(1), {"desc": f"subagente {r.group(1)[:8]}"})
+                task = tasks.setdefault(r.group(1), {"desc": f"subagente {r.group(1)[:8]}", "kind": "Agent"})
                 task.update(alive=True, soft=False)
                 handed_back.discard(r.group(1))  # resumed after its report: running again
             if results:
@@ -662,8 +952,16 @@ def work_in_flight(session: str, since_ms: int, now_ms: int | None = None) -> di
         out["pending"] = "its last input had no answer yet"
     elif queued > 0:
         out["pending"] = f"{queued} queued input(s) not taken yet"
-    out["tasks"] = [t["desc"] for tid, t in tasks.items()
-                    if t.get("alive") and tid not in handed_back and t.get("desc") and (not t.get("expires") or t["expires"] > now_ms)]
+    live_items = [(tid, t) for tid, t in tasks.items()
+                  if t.get("alive") and tid not in handed_back and t.get("desc") and (not t.get("expires") or t["expires"] > now_ms)]
+    out["tasks"] = [t["desc"] for _, t in live_items]
+    # Work that runs without the model (a background command, a monitor that may do real
+    # work): the only kind that keeps a tab stopped on the limit where it is (L-311).
+    # Subagents doing a tool call and workflows not cut by the limit count too (L-312).
+    # Work cut by the limit is dead whatever it was (audit of 143).
+    out["real_work"] = [t["desc"] for tid, t in live_items if not t.get("soft") and (
+                        t.get("real") or t.get("kind") == "Workflow"
+                        or (t.get("kind") == "Agent" and subagent_busy(session, tid)))]
     if wakeup_ms > now_ms:
         out["tasks"].append("despertador programado (ScheduleWakeup) que ya no sonará")
     return out
@@ -1046,18 +1344,23 @@ def quiet(s: dict, now_ms: int | None = None) -> bool:
 
 def unsafe_to_move(s: dict) -> list[str]:
     """Why an idle tab must not be moved unattended (empty: safe). Its own background
-    commands, monitors, workflows or a pending wakeup die with the process. Its subagents
-    too, unless the tab itself stopped on the usage limit (then they run on the same spent
-    account and stop anyway; audit of auto switch release 2: once the window resets they
-    run again). A tab whose state is unknown is left alone."""
+    commands, monitors, workflows or a pending wakeup die with the process. When the tab
+    itself stopped on the usage limit, only work that runs without the model still blocks
+    (work_in_flight's real_work); the rest only makes turns, which hit the limit again on
+    that account, and the continue names it so the chat relaunches it (audit of auto
+    switch release 2, L-310 to L-312). A tab whose state is unknown is left alone."""
     if not s.get("session") or not s.get("started_ms") or s.get("status") != "idle":
         return ["state unknown"]
-    tasks = work_in_flight(s["session"], s["started_ms"])["tasks"]
+    flight = work_in_flight(s["session"], s["started_ms"])
+    tasks = flight["tasks"]
     if ended_on_limit(s["session"]):
-        # Work that already failed on the limit (a workflow, a command) is dead, not
-        # running: it is named in the continue so the chat relaunches it (audit of auto
-        # switch release 30: such a tab stayed on the spent account until its reset).
-        tasks = [t for t in tasks if not t.startswith("subagente") and not t.endswith("(cortado por el límite)")]
+        # Turns on the spent account only hit the limit again, so work that needs the model
+        # (wakeups, polling monitors, subagents waiting for it or stopped on the limit, work
+        # cut by the limit) dies harmlessly and is named in the continue (audit of auto
+        # switch releases 2 and 30, L-310). Work that runs without the model blocks: a
+        # background command, a monitor that is not a clear poll, a subagent in a tool
+        # call, a workflow not cut by the limit (L-311, L-312).
+        tasks = list(flight.get("real_work") or [])
     return tasks
 
 

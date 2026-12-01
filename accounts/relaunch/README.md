@@ -33,7 +33,23 @@ A switch (a shell switch command, the Latidos control or the auto switch) ends b
    subagents (in practice the only work whose failure names the limit; text inside quotes
    and usage-policy refusals do not count) that "failed" on the usage limit unless the
    session closed a normal turn after that; they are named in the continue and, being
-   dead, do not hold back a tab stopped on the limit. Local slash commands (`/usage`, `/context`...) are not inputs, and a `/usage`
+   dead, do not hold back a tab stopped on the limit. On such a tab, work that needs the model
+   does not hold it back either: wakeups, monitors that only watch (a strict grammar: a pipeline
+   or while loop of commands that can neither write nor run another, such as tail, grep,
+   sleep, an http(s) GET curl or gh run watch, or a script named like a watcher (watch, poll,
+   monitor), redirections only to /dev/null or of stderr to a .log or .err file under /tmp, word boundaries
+   that match the shell's (a quoted part that would split differently is refused), each
+   line a command of its own and `#` read as text, a script only by a plain path and with
+   no runner flags but Python's `-u -B -I -E`, no `$`, backslash or backtick outside
+   single quotes (no variable, escape or line continuation), no unquoted `#` comment,
+   brace, glob or blank other than space, tab and newline, and curl only to http(s) URLs
+   with no `@file` value, and no real-work word such as
+   apply, cp or update; `watch`, `fswatch`, here-docs and subshells count as real work), subagents waiting for the model or stopped
+   on the limit, and work cut by the limit. They only make turns, which hit the limit again;
+   the continue names them. Work that runs without the model still does: a background
+   command, any other monitor, a subagent with a tool call still open (parallel calls
+   included) or background work of its own (a command,
+   a monitor, a nested agent or a workflow), read over its whole transcript, a workflow not cut by the limit. Local slash commands (`/usage`, `/context`...) are not inputs, and a `/usage`
    typed after the limit error does not hide that error, nor do the notices of subagents that
    failed on the same limit and arrive after it (auto switch release 42).
    Only what belongs to the ended process counts (its `startedAt`), and a TaskStop ends a
