@@ -542,7 +542,31 @@
     return t;
   }
 
-  var api = { dayStart: dayStart, addDays: addDays, isMidnight: isMidnight, dayCount: dayCount, daySpan: daySpan,
+  // L-322: a cap from a pointer position on a bar (5..100 in steps of 5), and back.
+  var CAP_STEP = 5, CAP_MIN = 5;
+  function capSnap(pct) {
+    if (!isFinite(pct)) return 100;
+    return Math.max(CAP_MIN, Math.min(100, Math.round(pct / CAP_STEP) * CAP_STEP));
+  }
+  function capFromX(x, left, width) {
+    return width > 0 ? capSnap((x - left) / width * 100) : 100;
+  }
+  // A drag moves the cap by how far the pointer went, never to where it was grabbed.
+  function capDrag(start, dx, width) {
+    return width > 0 ? capSnap(start + dx / width * 100) : capSnap(start);
+  }
+  // Arrow keys and Home / End on a cap handle; null for any other key.
+  function capKey(key, cap) {
+    if (key === "ArrowLeft" || key === "ArrowDown") return capSnap(cap - CAP_STEP);
+    if (key === "ArrowRight" || key === "ArrowUp") return capSnap(cap + CAP_STEP);
+    if (key === "PageDown") return capSnap(cap - 4 * CAP_STEP);
+    if (key === "PageUp") return capSnap(cap + 4 * CAP_STEP);
+    if (key === "Home") return CAP_MIN;
+    if (key === "End") return 100;
+    return null;
+  }
+
+  var api = { capSnap: capSnap, capFromX: capFromX, capDrag: capDrag, capKey: capKey, dayStart: dayStart, addDays: addDays, isMidnight: isMidnight, dayCount: dayCount, daySpan: daySpan,
               presetDays: presetDays, stepRange: stepRange, stepPast: stepPast, monthSpan: monthSpan, presetBack: presetBack, dayLabel: dayLabel,
               sumDays: sumDays, spanTotal: spanTotal,
               frameGap: frameGap, slices: slices, CALM_FPS: CALM_FPS, BLUR_FPS: BLUR_FPS, setLang: I.setLang, lang: I.getLang, t: I.t, count: count, groupSep: groupSep, month: month,

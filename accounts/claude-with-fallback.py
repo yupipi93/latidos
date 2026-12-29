@@ -275,6 +275,54 @@ def without_paused(order: list[str], paused: set[str]) -> list[str]:
     return order
 
 
+# L-322: an account at one of its caps (claude-caps.json) is never tried, and a run on an
+# account that reaches its cap meanwhile is ended and continued on the next account, as
+# after a limit. Checked every CAP_CHECK_SECONDS against the quota source's cache file.
+CAP_CHECK_SECONDS = max(1.0, float(os.environ.get("CLAUDE_FALLBACK_CAP_CHECK_SECONDS", "20") or 20))
+
+
+def capped_accounts() -> dict[str, list[dict]]:
+    try:
+        return accounts_config.capped()
+    except Exception as exc:  # noqa: BLE001  a broken caps or quota file caps nothing, with a log line
+        log(f"caps not readable ({exc.__class__.__name__}): none applied")
+        return {}
+
+
+def without_capped(order: list[str], capped: dict[str, list[dict]]) -> list[str]:
+    """L-322: accounts at a cap are never tried, pinned or not, even when none is left."""
+    gone = [a for a in order if a in capped]
+    if gone:
+        log("skipping account(s) at their cap: " + "; ".join(f"{a} ({accounts_config.cap_text(capped[a])})" for a in gone))
+    return [a for a in order if a not in capped]
+
+
+def cap_refusal(capped: dict[str, list[dict]], stream: bool, json_out: bool) -> int:
+    """Every account to try is at its cap: no run at all, and a limit result the caller
+    reads as a usage limit (a ticket desk waits for a reset)."""
+    resets = sorted(str(h["until"]) for hits in capped.values() for h in hits if h.get("until"))
+    text = ("You've hit your limit: every Claude account is at the cap set for it ("
+            + "; ".join(f"{a} {accounts_config.cap_text(h)}" for a, h in sorted(capped.items())) + ")"
+            + (f" · first reset {resets[0]}" if resets else ""))
+    log(text)
+    result = {"type": "result", "subtype": "error_during_execution", "is_error": True, "result": text,
+              "num_turns": 0, "account_cap": True}
+    if stream or json_out:
+        sys.stdout.buffer.write((json.dumps(result) + "\n").encode())
+        sys.stdout.buffer.flush()
+    sys.stderr.write(text + "\n")
+    return 1
+
+
+def wants_json(args: list[str]) -> bool:
+    for i, a in enumerate(args):
+        if a == "--":
+            return False
+        if a == "--output-format=json" or (a == "--output-format" and args[i + 1:i + 2] == ["json"]):
+            return True
+    return False
+
+
 def wants_stream(args: list[str]) -> bool:
     """`--output-format stream-json` (either spelling) before a `--`."""
     for i, a in enumerate(args):
@@ -290,9 +338,10 @@ class Attempt:
     stderr, and whether it already did work (then it is never re-run)."""
 
     def __init__(self, returncode: int, stdout: bytes, stderr: bytes, progressed: bool = False,
-                 session: str | None = None):
+                 session: str | None = None, capped: list | None = None):
         self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
         self.progressed, self.session = progressed, session
+        self.capped = capped  # the cap hits that ended this run (L-322), else None
 
 
 STREAM_TAIL = 64 * 1024
@@ -416,7 +465,7 @@ def _feed(proc, data: bytes) -> None:
             pass
 
 
-def run_child(cmd: list[str], stdin: bytes, env: dict, stream: bool) -> Attempt:
+def run_child(cmd: list[str], stdin: bytes, env: dict, stream: bool, account: str | None = None) -> Attempt:
     """One attempt. Streamed: stdout copied line by line as it comes, a tail kept for the
     limit check. Buffered: everything captured. Stderr is collected aside."""
     # No signal between the spawn and the bookkeeping: a SIGTERM there would miss the new
@@ -427,6 +476,7 @@ def run_child(cmd: list[str], stdin: bytes, env: dict, stream: bool) -> Attempt:
                                 env=env, preexec_fn=_unblock)
         CHILDREN.add(proc)
         watcher = start_watcher(proc.pid)
+        marker = accounts_config.mark_run(proc.pid, account) if account else None
     finally:
         signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGNALS)
     err: list[bytes] = []
@@ -434,6 +484,23 @@ def run_child(cmd: list[str], stdin: bytes, env: dict, stream: bool) -> Attempt:
                threading.Thread(target=_feed, args=(proc, stdin), daemon=True)]
     for t in readers:
         t.start()
+    capped: list = []
+    done = threading.Event()
+
+    def watch_cap() -> None:
+        # L-322: the account reached its cap during the run: end it (our own child, by PID).
+        while not done.wait(CAP_CHECK_SECONDS):
+            hits = capped_accounts().get(account) if account else None
+            if hits and proc.poll() is None:
+                capped.extend(hits)
+                log(f"{account} reached its cap ({accounts_config.cap_text(hits)}) during the run: ending it")
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                return
+    cap_thread = threading.Thread(target=watch_cap, daemon=True)
+    cap_thread.start()
     out = bytearray()
     progressed = False
     session = None
@@ -455,6 +522,12 @@ def run_child(cmd: list[str], stdin: bytes, env: dict, stream: bool) -> Attempt:
                 del out[:len(out) - STREAM_TAIL]
         code = proc.wait()
     finally:
+        done.set()
+        if marker is not None:
+            try:
+                marker.unlink()
+            except OSError:
+                pass
         end_process(proc)
         CHILDREN.discard(proc)
         end_process(watcher)
@@ -463,7 +536,14 @@ def run_child(cmd: list[str], stdin: bytes, env: dict, stream: bool) -> Attempt:
     if not stream:
         progressed = buffered_progress(bytes(out))
         session = session_of(bytes(out))
-    return Attempt(code, bytes(out), b"".join(err), progressed, session)
+    final = final_result(bytes(out))
+    if capped and final is not None and not final.get("is_error"):
+        # Its answer was out before the cap was seen (the CLI was only tearing down): a
+        # success, never resumed elsewhere nor replaced by a limit (audit of 153).
+        log(f"{account} reached its cap just after its run finished; kept as a success")
+        capped = []
+        code = 0  # it answered: the SIGTERM after that is not its outcome (audit of 154)
+    return Attempt(code, bytes(out), b"".join(err), progressed, session, capped or None)
 
 
 # ---- Reading an attempt ------------------------------------------------------------------
@@ -601,7 +681,7 @@ def out_of_tokens(account: str, code: int, stdout: bytes, stderr: bytes) -> str 
 
 def notify(used: str, skipped: list[str]) -> None:
     names = ", ".join(ACCOUNTS[a]["name"] for a in skipped)
-    CFG.notify("warn", "Claude: cambio de cuenta",
+    CFG.notify("info", "Claude: cambio de cuenta",
                f"La cuenta {names} se ha quedado sin tokens o sin sesión; esta tarea automática "
                f"se ha hecho con la cuenta {ACCOUNTS[used]['name']}.", timeout=120)
 
@@ -753,8 +833,12 @@ def main() -> int:
     now = time.time()
     cooling = {a for a in ACCOUNTS if state.get(a, 0) > now}
     order = try_order(base, active_account(), PINNED or None, explicit, cooling)
-    order = without_paused(order, set(accounts_config.read_paused()))
     stream = wants_stream(args)
+    caps_hit = capped_accounts()
+    candidates = without_capped(order, caps_hit)
+    if order and not candidates:
+        return cap_refusal({a: caps_hit[a] for a in order if a in caps_hit}, stream, wants_json(args))
+    order = without_paused(candidates, set(accounts_config.read_paused()))
 
     skipped: list[str] = []
     last = None
@@ -769,14 +853,23 @@ def main() -> int:
                 f"{skipped[-1]}'s (no shared pool); returning the limit result")
             last = limited
             break
+        if account in capped_accounts():
+            # Reached its cap while an earlier account ran (L-322): never started.
+            log(f"{account} is at its cap now: not tried")
+            continue
         if stream and skipped:
             sys.stdout.buffer.write(fallback_marker(skipped[-1], account))
             sys.stdout.buffer.flush()
-        run = run_child([REAL, *account_args(account, run_args)], run_stdin, env_for(account), stream)
+        run = run_child([REAL, *account_args(account, run_args)], run_stdin, env_for(account), stream, account)
         if stream:
             sys.stderr.buffer.write(run.stderr)
             sys.stderr.buffer.flush()
-        reason, bench = classify_failure(account, run.returncode, run.stdout, run.stderr)
+        if run.capped:
+            # Ended at its cap (L-322): like a limit, without benching (the cap itself keeps
+            # it out until its window resets).
+            reason, bench = f"account cap reached ({accounts_config.cap_text(run.capped)})", False
+        else:
+            reason, bench = classify_failure(account, run.returncode, run.stdout, run.stderr)
         last = run
         session = run.session or session
         if reason is not None and (run.progressed or resuming):
@@ -831,7 +924,9 @@ def main() -> int:
                 # Only a success clears the account's bench and transient count (audit of 110).
                 update_state({account: None, f"transient:{account}": None})
             break
-        if bench:
+        if run.capped:
+            log(f"{account} {reason}; trying next account")
+        elif bench:
             log(f"{account} out of tokens or session ({reason[:200]}); trying next account")
             update_state({account: now + COOLDOWN_MINUTES * 60, f"transient:{account}": None})
         elif note_transient(account, now):
@@ -842,6 +937,13 @@ def main() -> int:
         skipped.append(account)
     else:
         log(f"all accounts failed ({','.join(skipped)}); returning the last error")
+
+    if last is None or last.capped:
+        # Nothing ran, or the last run was ended at its cap and no account could carry it on
+        # (L-322): the caller gets a usage-limit result.
+        if last is not None and not stream:
+            sys.stderr.buffer.write(last.stderr)
+        return cap_refusal(capped_accounts() or caps_hit, stream, wants_json(args))
 
     if not stream:
         sys.stdout.buffer.write(last.stdout)

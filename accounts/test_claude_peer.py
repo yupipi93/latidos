@@ -254,7 +254,7 @@ class BypassDisabled(unittest.TestCase):
         mt = self.account(remote={"channelsEnabled": True})
         seen = []
 
-        def fake_run(cmd, stdin, env, stream):
+        def fake_run(cmd, stdin, env, stream, account=None):
             seen.append((env.get("CLAUDE_CONFIG_DIR"), cmd[1:]))
             out = b"usage limit reached" if len(seen) == 1 else b"ok"
             return cwf.Attempt(1 if len(seen) == 1 else 0, out, b"")

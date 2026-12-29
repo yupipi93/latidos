@@ -51,6 +51,25 @@ Your shell reads it to set `CLAUDE_CONFIG_DIR`; these tools write it last when t
 | `claude-quota-warmup.py` | Weekday mornings (LaunchAgent): one tiny call per account so the 5-hour windows start early |
 | `claude_accounts.py`, `menubar.lua` | Login expiry per account and one-click renewal in the account's Chrome profile; a Hammerspoon menu bar item. Also Cursor's two logins: `cursor-cli` renews with `cursor-agent login`, its link opened in the Chrome profile of the optional config entry `"cursor": {"chrome_profile", "email"}`; `cursor-ide` can only be renewed from Cursor, so a click brings that profile to the front and opens Cursor for its Log in. `cursor-cli` and `cursor-ide` are reserved: no account may use them as its tag |
 
+## Caps per account
+
+A cap is the most of a window an account may spend: the 5-hour window and the week each
+have one, 5 to 100 % in steps of 5, 100 by default (no cap). They are set from the
+handles on the Latidos cards (or a page that relays its control), or `claude-account-control.py cap <tag>
+<five_hour> <weekly>`, and live in `claude-caps.json` next to the paused file
+(`CLAUDE_ACCOUNTS_CAPS_FILE` overrides it). An account is **capped** once the quota
+source's numbers for a window reach its cap, whoever spent it, until that window resets
+(numbers of any age count: a cap seen reached holds until the reset they name). The room
+the smart hierarchy weighs stops at the cap too (80 % cap, 60 % used: 20 left).
+
+| Tool | With a capped account |
+|---|---|
+| `claude-auto-switch.py` | Treats it as paused: never picks it, leaves it at once when it is the default (also with the switch disabled), moves its Cursor tabs every tick, busy ones too. Then, every tick, it stops what still runs on it: SIGTERM to the exact PID of each live session record in that account's folder (terminal chats, T3 Code threads, VS Code tabs, Cursor tabs a move could not take), only when the process is this user's, runs a Claude binary and started when the record says (`procStart`, in UTC, against `ps -o lstart` in UTC, so a reused PID is never hit), never itself or a parent. Busy sessions too: a turn in the middle of a command is cut there. A T3 Code thread resumes on the new account at its next message (its setting already points there); a terminal chat with its resume command. One notice per cap episode, plus one per tick that had to stop something. While a long tick holds the tick lock (a tab move), each minute still runs the cap part alone (watch, stop), with its own lock and state file (`caps-state.json`); it does not switch the default, so a default that reaches its cap during that move is left when the move ends and, meanwhile, what runs on it is stopped every minute. The fallback's run markers carry the process start time, so a reused PID never keeps an account in use. Numbers of a capped account in use (the default, one with live sessions, or one a headless fallback run is on: the fallback marks each run in `~/.local/state/claude-auto-switch/runs/`, `CLAUDE_ACCOUNTS_RUNS_DIR`) are read by how near the cap it is: its 5-hour window every minute within 10 points, every 2 minutes within 25; its week every minute within 3, every 3 minutes within 10; else, and for accounts not in use, every 10 minutes (one read covers every account). So an account spending up to 2 points of its 5-hour window a minute stops within 2 points of its cap; a burst faster than that can go further. Only interactive sessions leave a session record: a `claude -p` run started without the fallback is not seen |
+| `claude-account-control.py` | `activate` refuses it (`capped`); `state` gives `caps` and `capped` per account |
+| `claude-with-fallback.py` | Never tried, pinned or not, even when no account is left: then no run starts and the caller gets a usage-limit result ("You've hit your limit: every Claude account is at the cap set for it"). A run whose account reaches its cap meanwhile (checked every 20 s, `CLAUDE_FALLBACK_CAP_CHECK_SECONDS`) is ended and its session continues on the next account, as after a limit |
+| `claude-quota-resume.py` | Does not wake its chats |
+| `claude-quota-warmup.py` | Not warmed, not even with `-a` |
+
 ## Pausing an account
 
 A paused account (`claude-account-control.py pause <tag>`, or "Pause" in a Latidos card's
@@ -143,7 +162,8 @@ respected; the details, thresholds and every rule are in the module docstring an
 
 1. Write `claude-accounts.json` (copy the example). One account with `config_dir: ""`.
    `notify` is optional: a notifier's path or command (with its fixed arguments), called
-   as `<notify...> <level> <title> <body>`. `timezone` is optional (default: the machine's).
+   as `<notify...> <level> <title> <body>`. `warn` and `crit` need something from you, `info`
+   and `ok` are only news, so a notifier can drop them. `timezone` is optional (default: the machine's).
    Without a config, or with a broken one, the tools do nothing harmful: the auto switch
    says so and exits, the fallback runs the plain CLI.
 2. Log every other account in once: `CLAUDE_CONFIG_DIR=~/.claude.<x> command claude /login`

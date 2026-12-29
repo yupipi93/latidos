@@ -69,6 +69,33 @@ class Pricing(unittest.TestCase):
         # 1M of each component at Opus 5.5 rates: 4 + 20 + 0.20 + 5 + 8
         self.assertAlmostEqual(latidos.call_cost("claude-opus-5-5", 1e6, 1e6, 1e6, 1e6, 1e6), 37.2)
 
+    def test_56_models_have_their_own_rates(self):
+        # Opus 5.6 was priced as Opus 5 and Sonnet 5.6 as Sonnet 5 (L-327).
+        for model, key, usd in (("claude-opus-5-6", "claude-opus-5-6", 37.2),
+                                ("claude-opus-5-6-high", "claude-opus-5-6", 37.2),
+                                ("claude-sonnet-5-6", "claude-sonnet-5-6", 18.6)):
+            self.assertEqual(latidos.price_row(model)[0], key)
+            self.assertAlmostEqual(latidos.call_cost(model, 1e6, 1e6, 1e6, 1e6, 1e6), usd)
+        self.assertEqual(latidos.price_row("opus")[0], "claude-opus-5-6")
+
+    def test_stored_calls_are_priced_again_once(self):
+        path = os.path.join(tempfile.mkdtemp(), "l.db")
+        con = latidos.connect(path)
+        con.execute("DELETE FROM meta WHERE k = 'repriced'")
+        put = "INSERT INTO calls (msg_id, ts, model, inp, out, cread, cw5, cw1h, fast, usd) VALUES (?,1,?,1000000,0,0,0,0,?,?)"
+        con.executemany(put, [("a", "claude-opus-5-6", 0, 5.0), ("b", "us.anthropic.claude-opus-5-6-v1:0", 1, 10.0),
+                              ("c", "claude-opus-5", 0, 5.0), ("d", "claude-opus-5-5", 0, 99.0)])
+        version = lambda c: int(c.execute("SELECT v FROM meta WHERE k = 'data_version'").fetchone()[0])
+        before = version(con)
+        con.commit()
+        con.close()
+        con = latidos.connect(path)
+        self.addCleanup(con.close)
+        self.assertEqual(dict(con.execute("SELECT msg_id, usd FROM calls")), {"a": 4.0, "b": 8.0, "c": 5.0, "d": 99.0})
+        self.assertEqual(version(con), before + 1)
+        self.assertEqual(latidos._reprice(con), 0)
+        self.assertEqual(version(con), before + 1)
+
     def test_prefix_does_not_confuse_versions(self):
         self.assertEqual(latidos.price_row("claude-opus-5")[0], "claude-opus-5")
         self.assertEqual(latidos.price_row("claude-opus-5-5")[0], "claude-opus-5-5")
@@ -87,7 +114,7 @@ class Pricing(unittest.TestCase):
         self.assertAlmostEqual(long_, 0.075)
 
     def test_unknown_model_falls_back_by_family(self):
-        self.assertEqual(latidos.price_row("claude-sonnet-9")[0], "claude-sonnet-5-5")
+        self.assertEqual(latidos.price_row("claude-sonnet-9")[0], "claude-sonnet-5-6")
 
 
 class Parsing(unittest.TestCase):
@@ -2456,6 +2483,55 @@ class PauseControlTest(unittest.TestCase):
         self.assertEqual(spawned, [["drain", "home"]])
 
 
+class CapControlTest(unittest.TestCase):
+    """L-322: caps per account through the account control (no real command)."""
+
+    make = PauseControlTest.make
+
+    def test_cap_passes_both_values(self):
+        ctl, calls, spawned, _ = self.make({"ok": True, "tag": "home", "caps": {"five_hour": 80, "weekly": 100},
+                                            "capped": None})
+        r = ctl.cap("home", 80, 100)
+        self.assertEqual(r, {"ok": True, "tag": "home", "caps": {"five_hour": 80, "weekly": 100}, "capped": None})
+        self.assertIn(["cap", "home", "80", "100"], calls)
+        self.assertEqual(spawned, [])
+
+    def test_bad_values_never_reach_the_command(self):
+        ctl, calls, _, _ = self.make({"ok": True})
+        for five, week in ((81, 100), (0, 100), (100, 105), ("80", 100), (True, 100), (80.5, 100), (None, 100),
+                           (float("nan"), 100), (float("inf"), 100), (100, float("-inf")), (10 ** 400, 100)):
+            with self.assertRaises(ValueError):
+                ctl.cap("home", five, week)
+        with self.assertRaises(ValueError):
+            ctl.cap("nobody", 80, 80)
+        self.assertNotIn("cap", [c[0] for c in calls])
+
+    def test_a_refusal_is_an_error(self):
+        ctl, _, _, _ = self.make({"ok": False, "error": "bad_cap"})
+        with self.assertRaises(ValueError):
+            ctl.cap("home", 80, 80)
+
+    def test_activate_refuses_a_capped_account(self):
+        ctl, _, spawned, st = self.make({"ok": True})
+        st["accounts"][1]["capped"] = [{"window": "weekly", "used": 91, "cap": 90, "until": None}]
+        with self.assertRaises(latidos.ControlRefused) as cm:
+            ctl.activate("home")
+        self.assertEqual(cm.exception.code, "capped")
+        self.assertEqual(spawned, [])
+        ctl.activate("spare")
+        self.assertEqual(spawned, [["activate", "spare"]])
+
+    def test_the_page_has_the_handles(self):
+        with open(os.path.join(HERE, "web", "app.js")) as fh:
+            js = fh.read()
+        self.assertIn('postJSON("/api/claude-control/cap"', js)
+        self.assertIn('h.setAttribute("role", "slider")', js)
+        with open(os.path.join(HERE, "web", "i18n.js")) as fh:
+            i18n = fh.read()
+        for key in ("control.capped", "control.cap.label", "control.err.capped", "control.cap.saved"):
+            self.assertEqual(i18n.count('"%s"' % key), 2, key)
+
+
 class Http(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -2896,8 +2972,8 @@ class Http(unittest.TestCase):
         self.assertIn("""fa.dataset.eye ? 'button[data-eye="' + fa.dataset.eye + '"]'""", js)
         self.assertIn("includesNow() && shownEv(item.ev)) onLive(item.ev);", js)
         # The eye and Renew buttons never start a drag of the card.
-        drag = js[js.index('$("q-list").addEventListener("pointerdown"'):]
-        self.assertIn('if (e.target.closest("button")) return;', drag[:200])
+        drag = js[js.index('// Drag to reorder, and long-press'):]
+        self.assertIn('if (e.target.closest("button, .q-cap")) return;', drag[:400])
         with open(os.path.join(HERE, "web", "i18n.js")) as fh:
             i18n = fh.read()
         for key in ("eye.hide", "eye.show", "eye.last", "quota.use", "quota.use.tip", "sheet.last.tip", "login.until", "login.renew", "login.cursor.tip"):

@@ -285,7 +285,7 @@ lands in the wrong place. `classify.py` asks a model instead.
   subagent notices or command echoes), the cost of the work until the next prompt, the
   repositories the tools touched, the git branch. Short follow-ups ("yes", "go on") join
   the turn before; long sessions are capped at 120 turns by merging the cheapest ones.
-- Dossiers go in batches to `claude -p` (default model `claude-opus-5-5`, no tools, no
+- Dossiers go in batches to `claude -p` (default model `claude-opus-5-6`, no tools, no
   settings, no MCP servers, run from `~/.local/state/latidos/classifier`, so its own cost
   shows in Latidos under automation). The model returns segments: where the work changed,
   its kind (`client`, `internal`, `tool`, `personal`), client, project, task and ticket.
@@ -360,7 +360,7 @@ User configuration lives in `~/.config/latidos/` (or `$XDG_CONFIG_HOME/latidos`,
 | `account_colors` | `{}` | Card colour per account tag, e.g. `{"work": "#d81b4a"}` |
 | `account_logins` | `{}` | Where each account tag's Claude Code login lives: its config folder (`~/.claude-work`) or `.claude.json`; for the default `~/.claude` the file next to it (`~/.claude.json`) is used. Only the account and organisation ids are read (one user in two organisations is two accounts; calls are stored as `<account>/<organisation>`). Each call is credited to the account in its transcript (`session-owner`), sparks fly from that card, and a non-active account with calls in the last 30 min shows an "outgoing" badge. Subagent calls take their session's latest account. Empty: every call flies from the active card. The same tags label every task in a cell's sheet ("Claude · mt", with shares when a task mixes accounts) and the cell's split under its stats; a call on Bedrock or Vertex (read from the model id) or a non-Claude model shows that provider instead, an account not listed here or a call older than the owner records shows plain "Claude", and Cursor conversations show "Cursor". Bedrock and Vertex are told only when the transcript keeps the provider's model id |
 | `account_logins_tool` | `[]` (off) | Command that reports and renews the Claude logins, as an argv prefix (`["python3", "~/latidos/accounts/claude_accounts.py"]`). It must answer `status --json` (`{"accounts": [{"tag", "state": "ok"/"soon"/"expired"/"missing"/"wrong", "expires_at", "days_left", "renewing"}]}`; anything else it prints, e-mails included, never reaches the page) and `login <tag>` (run detached after a click on Renew; `claude_accounts.py` opens claude.ai in that account's Chrome profile). Cursor's session expiry is read from Cursor's own token (`exp` only) without it |
-| `account_control` | `[]` (off) | Command that lets the account cards change the default Claude account, as an argv prefix (`["python3", "~/bin/claude-control.py"]`, `~` expanded). It must answer `state` (`{"active", "order": [tags], "accounts": [{"tag", "rank", "weight", "score", "session_room", "weekly_room", "fresh", "usable", "spent"}], "best", "auto": {"enabled"}, "activation": {"tag", "phase", "started_at", "ok", "error", "tabs"}}`), `activate <tag>` (may take minutes; it writes its progress where `state` reads it, and reports a run that died as `phase: "done"`, since Latidos treats any other phase as running), `order <tag,tag,...>` (`{"ok", "order"}`), `pause <tag>` (`{"ok", "paused": [tags], "active", "cursor_tabs"}`; `error: "last_account"` when it would leave none), `resume <tag>` (`{"ok", "paused": [tags]}`) and `drain <tag>` (a long run like `activate`, `kind: "drain"`), with one JSON object on the last line of stdout; `state` may add `paused`, `cursor_tabs` and `other_sessions` per account. Then a right-click (long-press on a phone) on a Claude card opens a menu to make it active, change its priority, force its Cursor tabs out now or pause it (never chosen, emptied every minute, busy tabs too, until resumed), and the cards can be dragged to reorder them. Empty: the cards only show |
+| `account_control` | `[]` (off) | Command that lets the account cards change the default Claude account, as an argv prefix (`["python3", "~/bin/claude-control.py"]`, `~` expanded). It must answer `state` (`{"active", "order": [tags], "accounts": [{"tag", "rank", "weight", "score", "session_room", "weekly_room", "fresh", "usable", "spent"}], "best", "auto": {"enabled"}, "activation": {"tag", "phase", "started_at", "ok", "error", "tabs"}}`), `activate <tag>` (may take minutes; it writes its progress where `state` reads it, and reports a run that died as `phase: "done"`, since Latidos treats any other phase as running), `order <tag,tag,...>` (`{"ok", "order"}`), `pause <tag>` (`{"ok", "paused": [tags], "active", "cursor_tabs"}`; `error: "last_account"` when it would leave none), `resume <tag>` (`{"ok", "paused": [tags]}`) `drain <tag>` (a long run like `activate`, `kind: "drain"`) and `cap <tag> <five_hour> <weekly>` (`{"ok", "caps", "capped"}`, L-322), with one JSON object on the last line of stdout; `state` may add `paused`, `caps`, `capped`, `cursor_tabs` and `other_sessions` per account. Then a right-click (long-press on a phone) on a Claude card opens a menu to make it active, change its priority, force its Cursor tabs out now or pause it (never chosen, emptied every minute, busy tabs too, until resumed), and the cards can be dragged to reorder them. Each card's 5-hour and weekly bar has a handle (drag, or arrows when focused) that sets that window's cap in steps of 5 % (L-322, see `accounts/README.md`, "Caps"). Empty: the cards only show |
 | `label` | `local.latidos` | launchd label used by `install` |
 
 A key of the wrong type (a number for `code_dir`, an object for `roots`) is ignored with a
@@ -421,7 +421,7 @@ root's resolved path. A folder reached twice (a link loop) is walked once.
 
 The page writes only these two files, through `POST /api/rename` and `POST /api/assign`
 (and, when `account_control` is set, runs that command through `POST /api/claude-control/activate`,
-`/order`, `/pause` and `/drain`; when `account_logins_tool` is set, `POST /api/logins/renew`;
+`/order`, `/pause`, `/drain` and `/cap`; when `account_logins_tool` is set, `POST /api/logins/renew`;
 same guards):
 JSON bodies with the `X-Latidos: 1` header (a page of another site cannot send it without
 a preflight, which the server refuses), behind the same Host guard as every request. A
@@ -442,7 +442,7 @@ A file that is not a JSON object of strings is ignored with a warning on stderr.
 | `LATIDOS_CONFIG`, `LATIDOS_BOARDS`, `LATIDOS_ALIASES`, `LATIDOS_ASSIGN` | `config.json`, `boards.json`, `aliases.json`, `assign.json` in the config folder |
 | `LATIDOS_CLASSIFIED`, `LATIDOS_TAXONOMY` | `classified.json`, `taxonomy.json` in the config folder |
 | `LATIDOS_FOLD_SHARE` | 0.03 (share of a range a client's project needs for its own cell) |
-| `LATIDOS_CLASSIFY_MODEL`, `LATIDOS_CLASSIFY_CLAUDE`, `LATIDOS_CLASSIFY_WORKDIR` | `claude-opus-5-5`, `claude` in PATH, `~/.local/state/latidos/classifier` |
+| `LATIDOS_CLASSIFY_MODEL`, `LATIDOS_CLASSIFY_CLAUDE`, `LATIDOS_CLASSIFY_WORKDIR` | `claude-opus-5-6`, `claude` in PATH, `~/.local/state/latidos/classifier` |
 | `LATIDOS_ROOTS` | `roots` from `config.json` (colon-separated) |
 | `LATIDOS_HOME_URL` | `accounts_url` from `config.json` (empty turns the cards off) |
 | `LATIDOS_LABEL` | `label` from `config.json` |
@@ -493,7 +493,7 @@ clients must use the bound address or a name listed in `LATIDOS_ALLOWED_HOSTS`
 (comma-separated, with or without `:<port>`).
 
 With `account_control` set, whoever can reach the page can also switch the default Claude
-account, reorder the priority, pause an account and end its Cursor tabs (they reopen on
+account, reorder the priority, pause an account, set its caps (which stop its chats when reached) and end its Cursor tabs (they reopen on
 the active account) from the cards, not only read: the same trust as the
 rename and move writes. A proxy that forwards to Latidos on loopback (a tailnet or LAN
 front that rewrites the Host) extends that to every device that reaches the proxy; leave

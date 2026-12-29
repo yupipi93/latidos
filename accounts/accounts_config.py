@@ -123,6 +123,236 @@ def update_paused(mutate, path: Path | None = None):
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
+# ---- Caps (L-322) ----------------------------------------------------------------------
+#
+# A cap is the most of a window (the 5-hour one or the week) an account may spend, set from
+# the Latidos cards (or a page relaying their control) in steps of CAP_STEP. 100 is no cap. An account whose
+# window has reached its cap is "capped" until that window resets: the automatic switch
+# leaves it at once, moves its Cursor tabs and stops its other chats, the headless fallback
+# never runs on it (and ends a run that reaches it), the wake-up and the warm-up skip it,
+# and `activate` refuses it. Whoever spent it (our agents or anything else) does not matter:
+# the numbers come from the quota source, which reads the account's own usage.
+
+CAP_WINDOWS = ("five_hour", "weekly")
+CAP_REPORT_KEY = {"five_hour": "session", "weekly": "weekly"}  # the quota source's names
+CAP_STEP = 5
+CAP_MIN = 5
+
+
+def caps_file_path() -> Path:
+    """`claude-caps.json` next to the paused file (CLAUDE_ACCOUNTS_CAPS_FILE overrides it)."""
+    if os.environ.get("CLAUDE_ACCOUNTS_CAPS_FILE"):
+        return Path(os.path.expanduser(os.environ["CLAUDE_ACCOUNTS_CAPS_FILE"]))
+    return paused_file_path().with_name("claude-caps.json")
+
+
+def valid_cap(value) -> int | None:
+    """A cap as an int between CAP_MIN and 100 on a CAP_STEP step, else None."""
+    if isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if num != num or num < CAP_MIN or num > 100 or num != int(num) or int(num) % CAP_STEP:
+        return None
+    return int(num)
+
+
+def read_caps(path: Path | None = None) -> dict[str, dict[str, int]]:
+    """{tag: {"five_hour": n, "weekly": n}} with only the caps below 100. A missing or
+    broken file, or a bad value, caps nothing (that value only)."""
+    try:
+        data = json.loads((path or caps_file_path()).read_text())
+    except (OSError, ValueError):
+        return {}
+    caps = data.get("caps") if isinstance(data, dict) else None
+    if not isinstance(caps, dict):
+        return {}
+    out: dict[str, dict[str, int]] = {}
+    for tag, entry in caps.items():
+        if not isinstance(tag, str) or not tag or not isinstance(entry, dict):
+            continue
+        kept = {w: valid_cap(entry.get(w)) for w in CAP_WINDOWS}
+        kept = {w: v for w, v in kept.items() if v is not None and v < 100}
+        if kept:
+            out[tag] = kept
+    return out
+
+
+def caps_of(tag: str, caps: dict | None = None) -> dict[str, int]:
+    """Both caps of one account, 100 where none is set."""
+    mine = (read_caps() if caps is None else caps).get(tag) or {}
+    return {w: int(mine.get(w, 100)) for w in CAP_WINDOWS}
+
+
+def update_caps(mutate, path: Path | None = None):
+    """Run `mutate(caps)` on the caps as they are now and save them under a lock, like
+    update_paused. Caps of 100 are dropped from the file."""
+    import fcntl
+    import datetime as _dt
+    path = path or caps_file_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + ".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            caps = read_caps(path)
+            result = mutate(caps)
+            clean = {t: {w: v for w, v in e.items() if v < 100} for t, e in caps.items()}
+            clean = {t: e for t, e in sorted(clean.items()) if e}
+            tmp = path.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps({"caps": clean, "updated_at": _dt.datetime.now(_dt.timezone.utc).isoformat()}) + "\n")
+            os.replace(tmp, path)
+            return result
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def _when(value):
+    import datetime as _dt
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        t = _dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=_dt.timezone.utc)
+
+
+def window_used(win, at) -> float | None:
+    """Percent used of one quota window: 0 once past its reset, 100 when full or locked."""
+    if not isinstance(win, dict):
+        return None
+    reset = _when(win.get("resets_at"))
+    if reset and reset <= at:
+        return 0.0
+    if win.get("full") or win.get("locked"):
+        return 100.0
+    try:
+        return float(win.get("percent"))
+    except (TypeError, ValueError):
+        return None
+
+
+def cap_hits(report, caps: dict[str, int], at) -> list[dict]:
+    """The windows of one account at or over their cap: [{window, used, cap, until}].
+    The numbers may be of any age: a window seen at its cap stays capped until its reset
+    (`until`, None when the source gave no reset time), whatever happened since."""
+    hits = []
+    if not isinstance(report, dict):
+        return hits
+    for window in CAP_WINDOWS:
+        cap = int(caps.get(window, 100))
+        if cap >= 100:
+            continue
+        win = report.get(CAP_REPORT_KEY[window])
+        used = window_used(win, at)
+        if used is None or used < cap:
+            continue
+        hits.append({"window": window, "used": round(used, 1), "cap": cap,
+                     "until": (win or {}).get("resets_at") if isinstance(win, dict) else None})
+    return hits
+
+
+def read_quota_cache(path: Path | None = None) -> dict:
+    """{tag: report} from the quota source's cache file (CONFIG.quota_cache)."""
+    try:
+        data = json.loads((path or CONFIG.quota_cache).read_text())
+    except (OSError, ValueError):
+        return {}
+    if isinstance(data, dict) and isinstance(data.get("accounts"), list):
+        return {a["tag"]: a for a in data["accounts"] if isinstance(a, dict) and isinstance(a.get("tag"), str)}
+    return {t: r for t, r in data.items() if isinstance(t, str) and isinstance(r, dict)} if isinstance(data, dict) else {}
+
+
+def capped(quota: dict | None = None, at=None, caps: dict | None = None) -> dict[str, list[dict]]:
+    """{tag: hits} of every account at one of its caps now (quota: {tag: report}, the cache
+    file when not given)."""
+    import datetime as _dt
+    at = at or _dt.datetime.now(_dt.timezone.utc)
+    caps = read_caps() if caps is None else caps
+    if not caps:
+        return {}
+    quota = read_quota_cache() if quota is None else quota
+    out = {}
+    for tag, mine in caps.items():
+        hits = cap_hits(quota.get(tag), mine, at)
+        if hits:
+            out[tag] = hits
+    return out
+
+
+def runs_dir() -> Path:
+    """Where the headless fallback marks its running `claude -p` runs, one file per run
+    (CLAUDE_ACCOUNTS_RUNS_DIR overrides it): the cap watch counts their accounts as in use
+    (audit of 154: a run on another account than the default left no session record)."""
+    if os.environ.get("CLAUDE_ACCOUNTS_RUNS_DIR"):
+        return Path(os.path.expanduser(os.environ["CLAUDE_ACCOUNTS_RUNS_DIR"]))
+    return HOME / ".local/state/claude-auto-switch/runs"
+
+
+def mark_run(pid: int, account: str) -> Path | None:
+    """Record a running headless run; returns the marker to remove when it ends."""
+    import datetime as _dt
+    try:
+        d = runs_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        path = d / f"{int(pid)}.json"
+        path.write_text(json.dumps({"pid": int(pid), "account": account, "lstart": _lstart(int(pid)),
+                                    "started": _dt.datetime.now(_dt.timezone.utc).isoformat()}))
+        return path
+    except OSError:
+        return None
+
+
+def _lstart(pid: int) -> str:
+    """The process's start time as `ps -o lstart` in UTC, "" when unknown."""
+    try:
+        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
+                             timeout=6, env={**os.environ, "TZ": "UTC"}).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return " ".join(out.split())
+
+
+def accounts_running() -> set[str]:
+    """Accounts with a live headless run: a marker whose process is alive and started when
+    the marker says (a reused PID does not count, audit of 155); stale markers go."""
+    out = set()
+    try:
+        files = list(runs_dir().glob("*.json"))
+    except OSError:
+        return out
+    for f in files:
+        try:
+            data = json.loads(f.read_text())
+            pid, account = int(data["pid"]), str(data["account"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        alive = True
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            alive = False
+        except PermissionError:
+            pass
+        if alive and data.get("lstart") and _lstart(pid) != data.get("lstart"):
+            alive = False  # the PID now belongs to another process
+        if not alive:
+            try:
+                f.unlink()
+            except OSError:
+                pass
+            continue
+        out.add(account)
+    return out
+
+
+def cap_text(hits: list[dict]) -> str:
+    """"5 h al 80 %" / "semana al 90 %" for messages (Spanish, like the other notices: L-154)."""
+    return ", ".join(("5 h" if h["window"] == "five_hour" else "semana") + f" al {h['cap']} %" for h in hits)
+
+
 class Account:
     """One Claude login: `dir` is its config folder, `env` the CLAUDE_CONFIG_DIR value to run
     it with (None for the default account, which runs with the variable unset)."""

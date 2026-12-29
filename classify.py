@@ -893,7 +893,7 @@ def _which(name):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="classify.py", description=__doc__.split("\n\n")[0])
     ap.add_argument("command", choices=("run", "consolidate", "status", "install", "uninstall"))
-    ap.add_argument("--model", default=L.env("CLASSIFY_MODEL", "claude-opus-5-5"))
+    ap.add_argument("--model", default=L.env("CLASSIFY_MODEL", "claude-opus-5-6"))
     ap.add_argument("--claude", default=L.env("CLASSIFY_CLAUDE", "claude"), help="the Claude Code CLI")
     ap.add_argument("--jobs", type=int, default=3, help="model calls in parallel")
     ap.add_argument("--limit", type=int, default=0, help="at most this many sessions")

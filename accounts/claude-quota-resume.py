@@ -627,7 +627,8 @@ def tick(dry_run: bool, ignore_reset: bool, include_closed: bool) -> int:
 
     # L-280: a paused account is not woken; its tabs are moved off it by the automatic
     # switch and continue on the new account. Left as they are for when it is resumed.
-    paused = set(accounts_config.read_paused())
+    # L-322: nor one at its cap, until its window resets.
+    paused = set(accounts_config.read_paused()) | set(accounts_config.capped())
     for tag in [t for t in due if t in paused]:
         # Said only to a person: the LaunchAgent would log it every 2 minutes (audit of 113).
         if sys.stdin.isatty():

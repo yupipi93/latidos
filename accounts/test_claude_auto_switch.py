@@ -586,6 +586,7 @@ class Tick(unittest.TestCase):
         self.assertIn("mt", self.state["spent"], "the account left is skipped until its reset")
         self.assertIn("Pestañas que continúan: 1", self.notified[0][1])
         self.assertNotIn("se moverán al terminar", self.notified[0][1])
+        self.assertEqual(self.notified[0][2], "ok", "it moved by itself: news only")
 
     def test_notice_mentions_tabs_paused_on_an_old_error(self):
         with mock.patch.object(cas, "move_safe_tabs", return_value=summary(("old", "old_error", False))):
@@ -603,6 +604,7 @@ class Tick(unittest.TestCase):
         self.assertIn("Pestañas que continúan: 0", body)
         self.assertIn("1 cortada(s) que no han podido seguir solas", body)
         self.assertIn("DEMO-123: Fix the gates", body)
+        self.assertEqual(self.notified[0][2], "warn", "a cut tab needs the owner")
         self.assertNotIn("home.local", body, "a finished tab is never asked to continue")
 
     def test_summary_survives_unicode_line_separators(self):
@@ -615,6 +617,7 @@ class Tick(unittest.TestCase):
         with mock.patch.object(cas, "move_safe_tabs", return_value="Traceback (most recent call last):\n boom"):
             self.run_tick(REAL(), errors=["s1"])
         self.assertIn("El movimiento de pestañas no terminó bien", self.notified[0][1])
+        self.assertEqual(self.notified[0][2], "warn")
 
     def test_follow_up_logs_moves_and_failures_only(self):
         self.state = {"last_switch_at": (AT - dt.timedelta(minutes=30)).isoformat(), "last_to": "mt", "seen": "mt"}

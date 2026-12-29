@@ -253,7 +253,12 @@ def warm(force: bool, names: list[str] | None) -> int:
         return 0
     todo = []
     paused = set(accounts_config.read_paused())
+    capped = accounts_config.capped()
     for tag in tags:
+        if tag in capped:
+            # L-322: an account at its cap spends nothing, not even on purpose.
+            log(f"{tag}: at its cap ({accounts_config.cap_text(capped[tag])}), not warmed")
+            continue
         if tag in paused and not names:
             # L-280: a paused account spends nothing; -a still warms it on purpose.
             log(f"{tag}: paused, not warmed")

@@ -15,3 +15,7 @@ os.environ["CLAUDE_ACCOUNTS_ORDER_FILE"] = os.path.join(_tempfile0.mkdtemp(prefi
 # Never the owner's paused set (L-280): a file that does not exist pauses nothing.
 import tempfile as _tempfile
 os.environ["CLAUDE_ACCOUNTS_PAUSED_FILE"] = os.path.join(_tempfile.mkdtemp(prefix="paused-test-"), "claude-paused.json")
+# Never the owner's caps (L-322): a file that does not exist caps nothing.
+os.environ["CLAUDE_ACCOUNTS_CAPS_FILE"] = os.path.join(_tempfile.mkdtemp(prefix="caps-test-"), "claude-caps.json")
+# Never the real run markers of the fallback (audit of 154).
+os.environ["CLAUDE_ACCOUNTS_RUNS_DIR"] = _tempfile.mkdtemp(prefix="runs-test-")

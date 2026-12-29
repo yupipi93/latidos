@@ -2300,7 +2300,7 @@
     });
     $("rank-hint").textContent = d.projects.length > 30 ? say("rank.top", { n: F.num(d.projects.length) }) : many("n.projects", d.projects.length);
     var ul = $("models"); ul.textContent = "";
-    var NAMES = { "claude-opus-5-5": "Opus 5.5", "claude-opus-5": "Opus 5", "claude-sonnet-5": "Sonnet 5", "claude-sonnet-5-5": "Sonnet 5.5",
+    var NAMES = { "claude-opus-5-6": "Opus 5.6", "claude-sonnet-5-6": "Sonnet 5.6", "claude-opus-5-5": "Opus 5.5", "claude-opus-5": "Opus 5", "claude-sonnet-5": "Sonnet 5", "claude-sonnet-5-5": "Sonnet 5.5",
                   "claude-fable-5": "Fable 5", "claude-fable-5-1": "Fable 5.1", "claude-fable-5-2": "Fable 5.2", "claude-haiku-5-5": "Haiku 5.5",
                   "claude-haiku-4-5": "Haiku 4.5", "claude-opus-4-8": "Opus 4.8" };
     d.models.forEach(function (m) {
@@ -3293,8 +3293,11 @@
       head.appendChild(out);
     }
     c.appendChild(head);
-    c.appendChild(winRow("5 h", a.session));
-    c.appendChild(winRow(say("quota.week"), a.weekly));
+    var r5 = winRow("5 h", a.session), rw = winRow(say("quota.week"), a.weekly);
+    r5.dataset.win = "five_hour";  // L-322: the cap handle of each window goes on its bar
+    rw.dataset.win = "weekly";
+    c.appendChild(r5);
+    c.appendChild(rw);
     var w = a.warmup;
     if (w && (w.last_at || w.next_at)) {
       var warm = node("div", "q-warm", w.last_at ? say("quota.warmed", { when: whenText(w.last_at) }) : say("quota.cold"));
@@ -3488,7 +3491,7 @@
   function renderAccounts() {
     var d = QA.data, list = $("q-list");
     if (!d) return;
-    if (QC.drag) { QC.dirty = true; return; }  // never rebuild under a dragged card
+    if (QC.drag || QC.capDrag || QC.capKeying) { QC.dirty = true; return; }  // never rebuild under a dragged card or cap
     // Keyboard focus survives the rebuild (audit of 78).
     var fa = document.activeElement, inList = fa && fa.closest && list.contains(fa);
     var focusTag = inList && fa.dataset.tag, focusBtn = inList && (fa.dataset.eye ? 'button[data-eye="' + fa.dataset.eye + '"]'
@@ -3593,12 +3596,204 @@
       p.title = say("control.paused.tip");
       head.appendChild(p);
     }
+    if (info && info.capped) {
+      // L-322: at a cap, out until that window resets (or the cap goes up).
+      card.dataset.capped = "1";
+      var goneOut = head.querySelector(".q-out");
+      if (goneOut) goneOut.remove();
+      var until = info.capped.map(function (h) { return Date.parse(h.until || ""); }).filter(isFinite);
+      var chip = node("span", "q-paused q-capped", say("control.capped"));
+      chip.title = say("control.capped.tip", { caps: capText(info.capped),
+                                               when: until.length ? whenText(new Date(Math.max.apply(null, until)).toISOString()) : "?" });
+      head.appendChild(chip);
+    }
+    addCapHandles(card, a.tag, info);
     if (info && info.score != null) card.title += " · " + say("control.score", { score: info.score.toFixed(1) });
     card.dataset.control = "1";
     card.tabIndex = 0;
     card.setAttribute("aria-haspopup", "menu");
     card.setAttribute("aria-label", say("control.card.aria", { name: a.label || a.tag, n: rankOf(a.tag) + 1 }));
   }
+  // ---- Caps (L-322): a handle on each bar sets how far that account may spend ------------
+  function capText(hits) {
+    return (hits || []).map(function (h) {
+      return say(h.window === "five_hour" ? "control.cap.5h" : "control.cap.week", { cap: h.cap });
+    }).join(", ");
+  }
+  function capsOf(info) {
+    var c = (info && QC.capPending && QC.capPending[info.tag] && QC.capWant[info.tag]) || (info && info.caps) || {};
+    return { five_hour: +c.five_hour || 100, weekly: +c.weekly || 100 };
+  }
+  function paintCap(row, cap) {
+    var bar = row.querySelector(".q-bar"), h = row.querySelector(".q-cap"), z = row.querySelector(".q-capzone");
+    if (!bar || !h) return;
+    h.style.left = cap + "%";
+    z.style.left = cap + "%";
+    row.dataset.capped = cap < 100 ? "1" : "";
+    h.setAttribute("aria-valuenow", String(cap));
+    h.setAttribute("aria-valuetext", cap < 100 ? say("control.cap.label", { cap: cap }) : say("control.cap.none"));
+    h.title = (cap < 100 ? say("control.cap.label", { cap: cap }) : say("control.cap.none")) + " · " + say("control.cap.tip");
+    var lab = h.querySelector("b");
+    if (lab) lab.textContent = cap + (I.getLang() === "es" ? "\u00a0%" : "%");
+  }
+  function addCapHandles(card, tag, info) {
+    var caps = capsOf(info);
+    Array.prototype.forEach.call(card.querySelectorAll(".q-row[data-win]"), function (row) {
+      var win = row.dataset.win, bar = row.querySelector(".q-bar");
+      if (!bar) return;
+      var zone = node("span", "q-capzone"), h = node("span", "q-cap");
+      h.appendChild(node("b"));
+      h.tabIndex = 0;
+      h.dataset.tag = tag;
+      h.dataset.win = win;
+      h.setAttribute("role", "slider");
+      h.setAttribute("aria-valuemin", "5");
+      h.setAttribute("aria-valuemax", "100");
+      h.setAttribute("aria-label", say(win === "five_hour" ? "control.cap.aria.5h" : "control.cap.aria.week", { tag: tag }));
+      bar.appendChild(zone);
+      bar.appendChild(h);
+      paintCap(row, caps[win]);
+    });
+  }
+  // Saves go out one at a time, each built at send time from the newest caps wanted for its
+  // account, so a quick 5 h then week change never loses one; while one is pending, a poll
+  // that answers with older caps does not repaint them (audit of a page relaying the caps).
+  QC.capWant = {};
+  QC.capPending = {};
+  QC.capChain = Promise.resolve();
+  function usedOf(tag, win) {
+    var acc = ((QA.data && QA.data.claude && QA.data.claude.accounts) || []).filter(function (x) { return x.tag === tag; })[0];
+    var w = acc && acc[win === "five_hour" ? "session" : "weekly"];
+    return w && isFinite(w.percent) ? +w.percent : null;
+  }
+  function saveCap(tag, win, cap) {
+    var info = ctlAccount(tag);
+    if (!info) return;
+    var before = capsOf(info), want = { five_hour: before.five_hour, weekly: before.weekly };
+    want[win] = cap;
+    if (before[win] === cap) { renderAccounts(); return; }
+    QC.capWant[tag] = want;
+    QC.capPending[tag] = (QC.capPending[tag] || 0) + 1;
+    info.caps = want;  // instant, the server confirms
+    renderAccounts();
+    var used = usedOf(tag, win);
+    QC.capChain = QC.capChain.then(function () {
+      var body = QC.capWant[tag] || want;
+      return postJSON("/api/claude-control/cap", { tag: tag, five_hour: body.five_hour, weekly: body.weekly }).then(function () {
+        var key = cap >= 100 ? "control.cap.lifted" : used != null && cap <= used ? "control.cap.below" : "control.cap.saved";
+        setNote(say(key, { tag: tag, cap: cap, win: say(win === "five_hour" ? "control.cap.win.5h" : "control.cap.win.week") }),
+                key === "control.cap.below" ? "error" : "ok");
+      }, function (e) {
+        // Only this window goes back, and only if nothing newer was asked for it.
+        var w = QC.capWant[tag];
+        if (w && w[win] === cap) w[win] = before[win];
+        setNote(errText(e, "control.err.cap"), "error");
+      });
+    }).then(function () {
+      QC.capPending[tag] -= 1;
+      var inf = ctlAccount(tag);
+      if (inf && QC.capWant[tag]) inf.caps = QC.capWant[tag];
+      if (!QC.capPending[tag]) { delete QC.capPending[tag]; QC.cut = QC.req; loadControl(true); }
+      renderAccounts();
+    });
+  }
+  // Drag (mouse, pen or touch): the cap moves by how far the pointer moved since the grab,
+  // never to where it was grabbed, and only past a small dead zone; on touch a mostly
+  // vertical move is a scroll of the panel, not a cap. Saved once, on release.
+  $("q-list").addEventListener("pointerdown", function (e) {
+    var h = e.target.closest(".q-cap");
+    if (!h) return;
+    e.stopPropagation();
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (QC.capDrag) {
+      if (QC.capDrag.id === e.pointerId) return;
+      // A drag whose end never came (a lost pointerup) is dropped, never left blocking the
+      // renders and the handles (audit of 155).
+      var stale = QC.capDrag;
+      QC.capDrag = null;
+      delete stale.row.dataset.dragging;
+      QC.dirty = true;
+    }
+    if (e.pointerType === "mouse") e.preventDefault();
+    var row = h.closest(".q-row");
+    QC.capDrag = { h: h, row: row, bar: row.querySelector(".q-bar"), id: e.pointerId, tag: h.dataset.tag,
+                   win: h.dataset.win, x: e.clientX, y: e.clientY, touch: e.pointerType !== "mouse",
+                   start: +h.getAttribute("aria-valuenow") || 100, on: false };
+    QC.capDrag.cap = QC.capDrag.start;
+  }, true);
+  addEventListener("pointermove", function (e) {
+    var st = QC.capDrag;
+    if (!st || e.pointerId !== st.id) return;
+    var dx = e.clientX - st.x, dy = e.clientY - st.y;
+    if (!st.on) {
+      if (Math.abs(dx) < 4 && Math.abs(dy) < 4) return;
+      if (st.touch && Math.abs(dy) >= Math.abs(dx)) { QC.capDrag = null; flushDirty(); return; }  // a scroll
+      st.on = true;
+      st.row.dataset.dragging = "1";
+      try { st.h.setPointerCapture(st.id); } catch (_) {}
+    }
+    e.preventDefault();
+    st.cap = F.capDrag(st.start, dx, st.bar.getBoundingClientRect().width);
+    paintCap(st.row, st.cap);
+  }, { passive: false });
+  function endCapDrag(e) {
+    var st = QC.capDrag;
+    if (!st || (e && e.pointerId !== st.id)) return;
+    QC.capDrag = null;
+    if (!st.on) { flushDirty(); return; }  // a tap: nothing changes
+    delete st.row.dataset.dragging;
+    QC.dragged = Date.now();  // the click that ends it is not a click on the card
+    if (e && e.type === "pointerup") saveCap(st.tag, st.win, st.cap);
+    else { QC.dirty = false; renderAccounts(); }  // cancelled: the saved cap again
+  }
+  addEventListener("pointerup", endCapDrag);
+  addEventListener("pointercancel", endCapDrag);
+  $("q-list").addEventListener("lostpointercapture", endCapDrag, true);
+  // Keyboard: arrows by 5 %, Page Up / Down by 20 %, Home / End, saved after a short pause;
+  // Esc drops a change not saved yet. A key on another handle saves the pending one first.
+  QC.capKeys = {};
+  function flushCapKey(id, refocus) {
+    var k = QC.capKeys[id];
+    if (!k) return;
+    clearTimeout(k.timer);
+    delete QC.capKeys[id];
+    QC.capKeying = Object.keys(QC.capKeys).length > 0;
+    saveCap(k.tag, k.win, k.cap);
+    if (refocus) setTimeout(function () {
+      var again = $("q-list").querySelector('.q-cap[data-tag="' + k.tag + '"][data-win="' + k.win + '"]');
+      if (again) again.focus();
+    }, 0);
+  }
+  $("q-list").addEventListener("keydown", function (e) {
+    var h = e.target.closest && e.target.closest(".q-cap");
+    if (!h) return;
+    var id = h.dataset.tag + "/" + h.dataset.win, k = QC.capKeys[id];
+    if (e.key === "Escape" && k) {
+      e.preventDefault();
+      e.stopPropagation();
+      clearTimeout(k.timer);
+      delete QC.capKeys[id];
+      QC.capKeying = Object.keys(QC.capKeys).length > 0;
+      paintCap(h.closest(".q-row"), k.orig);
+      if (!QC.capKeying) flushDirty();
+      return;
+    }
+    var now = +h.getAttribute("aria-valuenow") || 100, cap = F.capKey(e.key, now);
+    if (cap == null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    // This handle's entry first: saving another handle's pending change must not rebuild the
+    // list under this one (audit of 155).
+    k = QC.capKeys[id] || (QC.capKeys[id] = { tag: h.dataset.tag, win: h.dataset.win, orig: now });
+    QC.capKeying = true;
+    Object.keys(QC.capKeys).forEach(function (other) { if (other !== id) flushCapKey(other, false); });
+    paintCap(h.closest(".q-row"), cap);
+    k.cap = cap;
+    clearTimeout(k.timer);
+    QC.capKeying = true;
+    k.timer = setTimeout(function () { flushCapKey(id, true); }, 700);
+  }, true);
+
   function loadControl(fresh) {
     clearTimeout(QC.timer);
     var id = ++QC.req;
@@ -3692,6 +3887,7 @@
     if (e.code === "busy") return say(e.kind === "drain" ? "control.err.busy.drain" : "control.err.busy", { tag: e.tag || "?" });
     if (e.code === "no_control") return say("control.off");
     if (e.code === "last_account") return say("control.err.lastaccount");
+    if (e.code === "capped") return say("control.err.capped");
     if (!e.status) return say(key, { msg: say("control.err.network") });
     return say(key, { msg: "HTTP " + e.status });
   }
@@ -3808,12 +4004,13 @@
       } else if (ctl.error_code) {
         m.appendChild(node("div", "q-mx", say("control.err.state")));
       } else {
-        var isActive = ctl.active === tag, busy = !!ctl.busy, paused = !!(info && info.paused);
+        var isActive = ctl.active === tag, busy = !!ctl.busy, paused = !!(info && info.paused), capped = !!(info && info.capped);
         menuItem(m, isActive ? say("control.menu.active")
                  : say(paused ? "control.menu.activate.resume" : "control.menu.activate", { tag: acc.label || tag }),
                  function () { activate(tag); },
-                 { cls: "q-mi-main", disabled: isActive || busy || (info && !info.usable && !info.fresh),
-                   why: busy ? say(runKind(ctl) === "drain" ? "control.err.busy.drain" : "control.err.busy", { tag: runningTag(ctl) || "?" }) : "" });
+                 { cls: "q-mi-main", disabled: isActive || busy || capped || (info && !info.usable && !info.fresh),
+                   why: capped ? say("control.err.capped") : busy ? say(runKind(ctl) === "drain" ? "control.err.busy.drain" : "control.err.busy", { tag: runningTag(ctl) || "?" }) : "" });
+        if (capped) m.appendChild(node("div", "q-mx q-warnline", say("control.menu.capped", { caps: capText(info.capped) })));
         if (info && info.spent && !isActive) m.appendChild(node("div", "q-mx q-warnline", say("control.menu.spent")));
         // L-280: force the tabs off it now, or pause it until resumed.
         m.appendChild(node("div", "q-msep"));
@@ -3897,7 +4094,7 @@
 
   // Drag to reorder, and long-press for the menu on touch screens (no contextmenu there).
   $("q-list").addEventListener("pointerdown", function (e) {
-    if (e.target.closest("button")) return;  // the eye and Renew buttons are not a drag
+    if (e.target.closest("button, .q-cap")) return;  // the eye and Renew buttons and the caps are not a drag
     var card = e.target.closest('.qcard[data-control]');
     if (!card || (e.pointerType === "mouse" && e.button !== 0)) return;
     var r0 = card.getBoundingClientRect();

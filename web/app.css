@@ -479,6 +479,28 @@ body.refreshing .ranking { opacity: .85; }
 .q-row .pct { font-weight: 650; font-size: 12px; font-variant-numeric: tabular-nums; }
 .q-bar { height: 6px; border-radius: 999px; background: rgba(127, 127, 140, .22); overflow: hidden; }
 .q-bar i { display: block; height: 100%; border-radius: inherit; background: var(--q-ok); transition: width .8s cubic-bezier(.2, .8, .2, 1); }
+/* L-322: caps. The bar keeps its look; the handle and the shaded part past the cap sit on it. */
+.qcard[data-control] .q-bar { position: relative; overflow: visible; }
+.q-capzone { position: absolute; top: 0; bottom: 0; right: 0; border-radius: 0 999px 999px 0; pointer-events: none;
+  background: repeating-linear-gradient(135deg, rgba(127, 127, 140, .35) 0 3px, transparent 3px 6px); opacity: 0; }
+.q-row[data-capped="1"] .q-capzone { opacity: 1; }
+.q-cap { position: absolute; top: 50%; width: 18px; height: 22px; margin-left: -9px; transform: translateY(-50%);
+  cursor: ew-resize; touch-action: pan-y; z-index: 2; border-radius: 6px; outline: none; }
+.q-cap::before { content: ""; position: absolute; left: 7px; top: 4px; width: 4px; height: 14px; border-radius: 2px;
+  background: var(--ink); opacity: .22; transition: opacity .15s, background .15s, transform .15s; }
+.qcard:hover .q-cap::before, .q-cap:focus-visible::before { opacity: .55; }
+.q-row[data-capped="1"] .q-cap::before { background: var(--q-crit); opacity: .95; }
+.q-cap:focus-visible { box-shadow: 0 0 0 2px var(--focus, #6aa0ff); }
+.q-row[data-dragging="1"] .q-cap::before { transform: scaleY(1.25); opacity: 1; }
+.q-cap b { position: absolute; bottom: 100%; left: 50%; transform: translate(-50%, -2px); font: 650 10px/1.2 inherit;
+  white-space: nowrap; padding: 1px 4px; border-radius: 4px; background: var(--q-crit); color: #fff; opacity: 0;
+  pointer-events: none; transition: opacity .15s; }
+.q-row[data-dragging="1"] .q-cap b, .q-cap:focus-visible b { opacity: 1; }
+.qcard[data-capped="1"] { border-style: dashed; }
+.q-capped { color: var(--q-crit); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--q-crit) 60%, transparent); }
+.q-capped::before { content: "\25A0\FE0E\00a0"; }
+@media (pointer: coarse) { .q-cap { width: 28px; margin-left: -14px; height: 30px; } .q-cap::before { left: 12px; top: 8px; } }
+@media (prefers-reduced-motion: reduce) { .q-cap::before, .q-cap b { transition: none; } }
 .q-row[data-sev="warning"] .q-bar i { background: var(--q-warn); }
 .q-row[data-sev="critical"] .q-bar i { background: var(--q-crit); }
 .q-row[data-sev="critical"] .pct { color: var(--q-crit); }

@@ -65,6 +65,7 @@ import fcntl
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.request
@@ -209,7 +210,8 @@ def normalize(data) -> dict:
         return {a["tag"]: a for a in data["accounts"]
                 if isinstance(a, dict) and isinstance(a.get("tag"), str) and a["tag"] in ACCOUNTS}
     if isinstance(data, dict):
-        return {t: r for t, r in data.items() if isinstance(t, str) and t in ACCOUNTS and isinstance(r, dict)}
+        # The tag goes into each report: rooms() applies that account's caps (L-322).
+        return {t: dict(r, tag=t) for t, r in data.items() if isinstance(t, str) and t in ACCOUNTS and isinstance(r, dict)}
     return {}
 
 
@@ -220,14 +222,23 @@ def read_cache() -> dict:
         return {}
 
 
+# The newest forced read of this process: a cap seen there counts even before the cache
+# file catches up (L-322).
+LAST_FRESH: dict = {}
+
+
 def read_fresh() -> dict:
     """A forced read through the quota source's API (it asks Anthropic for every account)."""
+    global LAST_FRESH
     try:
         req = urllib.request.Request(QUOTA_API, headers={**CFG.quota_headers, "accept": "application/json"})
         with urllib.request.urlopen(req, timeout=40) as resp:
-            return normalize(json.loads(resp.read().decode()))
+            got = normalize(json.loads(resp.read().decode()))
     except Exception:  # noqa: BLE001  any failed read (incl. http.client.IncompleteRead) = no read
         return {}
+    if got:
+        LAST_FRESH = got
+    return got
 
 
 def is_fresh(report, at: dt.datetime) -> bool:
@@ -255,9 +266,19 @@ def room(win, at: dt.datetime) -> float | None:
 
 
 def rooms(report, at: dt.datetime) -> tuple[float | None, float | None]:
+    """Room left in the 5-hour and weekly windows, up to the account's caps (L-322): with a
+    cap of 80 %, 60 % used leaves 20, not 40."""
     if not isinstance(report, dict):
         return None, None
-    return room(report.get("session"), at), room(report.get("weekly"), at)
+    s, w = room(report.get("session"), at), room(report.get("weekly"), at)
+    tag = report.get("tag")
+    if isinstance(tag, str) and tag in ACCOUNTS:
+        caps = accounts_config.caps_of(tag, CAPS)
+        if s is not None:
+            s = max(0.0, s - (100 - caps["five_hour"]))
+        if w is not None:
+            w = max(0.0, w - (100 - caps["weekly"]))
+    return s, w
 
 
 def spent_windows(report, at: dt.datetime) -> list[str]:
@@ -365,8 +386,257 @@ def ranked(quota: dict, at: dt.datetime, tags) -> list[str]:
 
 
 def paused_tags() -> set[str]:
-    """Accounts paused from the Latidos cards (L-280): never chosen, emptied every tick."""
-    return set(accounts_config.read_paused()) & set(ACCOUNTS)
+    """Accounts paused from the Latidos cards (L-280) or at one of their caps (L-322): never
+    chosen, emptied every tick, left at once when they are the default."""
+    return (set(accounts_config.read_paused()) | set(capped_now())) & set(ACCOUNTS)
+
+
+# ---- Caps (L-322) ------------------------------------------------------------------------
+
+CAPS = accounts_config.read_caps()
+
+
+def capped_now(at: dt.datetime | None = None) -> dict[str, list[dict]]:
+    """{tag: hits} of the accounts at a cap now, from the cache file and this process's
+    newest forced read (a hit in either counts: it lasts until its window resets)."""
+    at = at or now()
+    out: dict[str, list[dict]] = {}
+    for quota in (read_cache(), LAST_FRESH):
+        for tag, hits in accounts_config.capped(quota, at, CAPS).items():
+            if tag in ACCOUNTS:
+                seen = {h["window"] for h in out.get(tag, [])}
+                out.setdefault(tag, []).extend(h for h in hits if h["window"] not in seen)
+    return out
+
+
+# How often the numbers of an account with a cap are read, by how far its use is from the
+# cap (audit of 153: a fixed 10-point zone let a busy account cross it between two reads,
+# and reading by the minute for days brought back the read storm of release 3). An account
+# in use (the default, or one with live sessions) spending 2 points of its 5-hour window a
+# minute, about 15 agents at once, still stops within 2 points of its cap; a week moves
+# about ten times slower. Accounts not in use spend nothing of ours: every FRESH_EVERY.
+CAP_PACE = {"five_hour": ((10, dt.timedelta(minutes=1)), (25, dt.timedelta(minutes=2))),
+            "weekly": ((3, dt.timedelta(minutes=1)), (10, dt.timedelta(minutes=3)))}
+
+
+def cap_read_every(at: dt.datetime) -> dt.timedelta | None:
+    """The longest a forced read may wait now so that no cap is crossed by much, or None
+    when no account has a cap."""
+    if not CAPS:
+        return None
+    quota = {**read_cache(), **LAST_FRESH}
+    hit = capped_now(at)
+    current = current_account()
+    running = accounts_config.accounts_running()  # headless fallback runs (audit of 154)
+    every = None
+    for tag, mine in CAPS.items():
+        if tag not in ACCOUNTS or tag in hit:
+            continue
+        try:
+            in_use = tag == current or tag in running or bool(live_sessions(tag))
+        except OSError:
+            in_use = True
+        for window, cap in mine.items():
+            used = accounts_config.window_used((quota.get(tag) or {}).get(accounts_config.CAP_REPORT_KEY[window]), at)
+            pace = FRESH_EVERY
+            if used is not None and in_use:
+                for gap, when in CAP_PACE[window]:
+                    if cap - used <= gap:
+                        pace = when
+                        break
+            every = pace if every is None else min(every, pace)
+    return every
+
+
+# The caps' own small state (last forced read, notices told), apart from the tick's state:
+# a cap pass also runs while a long tick holds the tick lock (audit of 154), under its own
+# lock, so it never writes the tick's file.
+CAP_STATE = STATE_DIR / "caps-state.json"
+CAP_LOCK = STATE_DIR / "caps.lock"
+
+
+def load_cap_state() -> dict:
+    try:
+        data = json.loads(CAP_STATE.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_cap_state(data: dict) -> None:
+    CAP_STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CAP_STATE.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data))
+    os.replace(tmp, CAP_STATE)
+
+
+def watch_caps(state: dict | None, at: dt.datetime, dry_run: bool) -> None:
+    """One forced read when the last one (any kind) is older than cap_read_every. Under the
+    tick lock (`state` given) it counts as the tick's routine read too, so the tick does
+    not read again (audit of 153); without it (`None`) the tick's state is left alone."""
+    every = cap_read_every(at)
+    if every is None:
+        return
+    cst = load_cap_state()
+    times = [parse_time(cst.get("last_cap_read_at"))]
+    if state is not None:
+        times.append(parse_time(state.get("last_fresh_at")))
+    last = max([t for t in times if t], default=None)
+    if last and at - last < every - dt.timedelta(seconds=5):
+        return
+    read_fresh()
+    if dry_run:
+        return
+    cst["last_cap_read_at"] = at.isoformat()
+    save_cap_state(cst)
+    if state is not None:
+        state["last_fresh_at"] = at.isoformat()
+        save_state(state)
+
+
+class cap_locked:
+    """CAP_LOCK held (blocking: cap work is short) around the tick's own cap work, so it
+    never overlaps a cap pass of the next minute (audit of 155: two notices, a lost write)."""
+
+    def __enter__(self):
+        CAP_LOCK.parent.mkdir(parents=True, exist_ok=True)
+        self.fh = CAP_LOCK.open("a")
+        fcntl.flock(self.fh, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        fcntl.flock(self.fh, fcntl.LOCK_UN)
+        self.fh.close()
+        return False
+
+
+def cap_pass(dry_run: bool = False) -> None:
+    """The cap part alone, for a minute when a long tick holds the tick lock: watch and
+    enforce, one pass at a time (audit of 154: a 20-minute tab move left caps unwatched).
+    It never switches the default (that is the tick's, under its lock): a default that
+    reaches its cap during a long move is left when the move ends, and meanwhile what runs
+    on it is stopped every minute."""
+    CAP_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with CAP_LOCK.open("a") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        watch_caps(None, now(), dry_run)
+        enforce_caps(dry_run)
+
+
+# Claude Code binaries a session record may name: the native binary (~/.local/bin/claude, the
+# Cursor extension's native-binary/claude) or a node cli.js of @anthropic-ai/claude-code.
+def is_claude_command(command: str) -> bool:
+    return bool(re.search(r"(^|/)claude( |$)", command)) or "@anthropic-ai/claude-code/" in command
+
+
+def same_process(row: dict, pid: int) -> bool:
+    """The live process with that PID is the one the session record was written for, not a
+    later process that got the PID of a crashed session (audit of 153): the record's
+    procStart must equal `ps -o lstart=`; a record without it is never trusted."""
+    want = " ".join(str(row.get("proc_start") or "").split())
+    if not want:
+        return False
+    try:
+        # Claude Code writes procStart in UTC; ps prints local time unless told (audit of 154).
+        got = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
+                             timeout=PS_TIMEOUT, env={**os.environ, "TZ": "UTC"}).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return " ".join(got.split()) == want
+
+
+def stop_capped_sessions(capped: dict[str, list[dict]], dry_run: bool) -> list[dict]:
+    """End every live interactive Claude session still on a capped account (L-322: "no se
+    usa más esa cuenta hasta que se reinicie"): terminal chats, T3 Code threads, VS Code tabs,
+    and Cursor tabs a move could not take (the default spent or capped too). Only the exact
+    PID of a session record in that account's folder, alive, owned by this user and running
+    a Claude binary, started when the record says, gets SIGTERM; never this process or one
+    of its parents. Returns the
+    sessions stopped."""
+    import signal
+    stopped = []
+    parents = set()
+    pid = os.getpid()
+    while pid > 1 and pid not in parents:  # this process and its ancestors are never stopped
+        parents.add(pid)
+        try:
+            out = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True,
+                                 timeout=PS_TIMEOUT).stdout.strip()
+            pid = int(out) if out.isdigit() else 1
+        except (OSError, subprocess.SubprocessError, ValueError):
+            break
+    for tag in sorted(capped):
+        try:
+            rows = live_sessions(tag)
+        except OSError:
+            continue
+        for row in rows:
+            p = row["pid"]
+            if p in parents:
+                continue
+            try:
+                line = subprocess.run(["ps", "-o", "uid=,command=", "-p", str(p)], capture_output=True,
+                                      text=True, timeout=PS_TIMEOUT).stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                continue
+            uid, _, command = line.partition(" ")
+            if not uid.strip().isdigit() or int(uid) != os.getuid() or not is_claude_command(command.strip()):
+                continue
+            if not same_process(row, p):
+                continue
+            entry = {"tag": tag, "pid": p, "session": row["session"], "entrypoint": row.get("entrypoint")}
+            if dry_run:
+                print(f"[dry-run] would stop {tag} session {row['session']} (pid {p}, {row.get('entrypoint')})")
+                stopped.append(entry)
+                continue
+            try:
+                os.kill(p, signal.SIGTERM)
+            except OSError:
+                continue
+            stopped.append(entry)
+            log(f"cap: stopped {tag} session {row['session']} (pid {p}, {row.get('entrypoint')})")
+    return stopped
+
+
+def enforce_caps(dry_run: bool) -> None:
+    """After every tick (also with the switch disabled): stop what still runs on a capped
+    account and tell the owner once per cap episode."""
+    at = now()
+    capped = capped_now(at)
+    if not capped:
+        return
+    state = load_cap_state()
+    stopped = stop_capped_sessions(capped, dry_run)
+    if dry_run:
+        return
+    told = list(state.get("cap_told") or [])
+    current = current_account()
+    for tag, hits in sorted(capped.items()):
+        # The reset to the nearest 10 minutes: its sub-second part changes on each read, and
+        # keyed by the raw time the notice went out every minute.
+        key = f"cap:{tag}:" + ",".join(f"{h['window']}@{near_minute(h.get('until'))}" for h in hits)
+        mine = [s for s in stopped if s["tag"] == tag]
+        if key in told and not mine:
+            continue
+        until = [parse_time(h.get("until")) for h in hits]
+        until = [u for u in until if u]
+        when = f" hasta las {max(until).astimezone():%H:%M}" if until else ""
+        body = f"{tag} llegó a su límite ({accounts_config.cap_text(hits)}): no se usa{when}."
+        if current == tag:
+            body += " Sigue siendo la cuenta por defecto: ninguna otra tiene margen."
+        if mine:
+            kinds = sorted({str(s.get("entrypoint") or "?") for s in mine})
+            body += (f" Detenidas {len(mine)} sesión(es) ({', '.join(kinds)}): escribe continúa en ellas"
+                     f" para seguir en {current}" + ("" if current != tag else " cuando haya margen") + ".")
+        if key not in told:
+            told.append(key)
+        state["cap_told"] = told[-50:]
+        save_cap_state(state)
+        # Stopping at the cap is what the owner asked for: only stopped sessions need them.
+        notify("Claude: cuenta en su límite", body, "warn" if mine else "info")
 
 
 def pick(quota: dict, current: str, at: dt.datetime, skip: dict | None = None, free_only: bool = False) -> str | None:
@@ -451,7 +721,12 @@ def just_read(report, at: dt.datetime) -> bool:
 def reset_minute(report, key: str) -> str:
     """A window's reset time to the minute (the API's sub-second part changes on each read)."""
     win = report.get(key) if isinstance(report, dict) else None
-    t = parse_time(win.get("resets_at")) if isinstance(win, dict) else None
+    return near_minute(win.get("resets_at") if isinstance(win, dict) else None)
+
+
+def near_minute(value) -> str:
+    """A reset time as a key that does not change between two reads of the same reset."""
+    t = parse_time(value)
     # Nearest 10 minutes: the API gives the same reset on both sides of a minute boundary
     # (22:29:59.98 and 22:30:00.41 in three reads, audit of auto switch release 3).
     return str(round(t.timestamp() / 600)) if t else "-"
@@ -484,10 +759,16 @@ def live_sessions(tag: str) -> list[dict]:
         if not isinstance(info, dict) or info.get("kind") != "interactive":
             continue
         pid, sid = info.get("pid"), info.get("sessionId")
-        if not pid or not sid or not cqr.pid_alive(int(pid)):
+        try:
+            # A malformed record is skipped, never a crash of the tick (audit of 153).
+            pid = int(pid)
+            started = dt.datetime.fromtimestamp(int(info.get("startedAt") or 0) / 1000, dt.timezone.utc)
+        except (TypeError, ValueError, OverflowError, OSError):
             continue
-        started = dt.datetime.fromtimestamp(int(info.get("startedAt") or 0) / 1000, dt.timezone.utc)
-        out.append({"pid": int(pid), "session": sid, "started": started, "entrypoint": info.get("entrypoint")})
+        if not pid or not sid or not cqr.pid_alive(pid):
+            continue
+        out.append({"pid": pid, "session": sid, "started": started, "entrypoint": info.get("entrypoint"),
+                    "proc_start": info.get("procStart")})
     return out
 
 
@@ -727,7 +1008,7 @@ def drain_paused(state: dict, current: str, paused: set[str]) -> bool:
         stuck = [e for e in (summary or []) if e.get("cut") and e.get("outcome") in STUCK]
         told = list(state.get("stuck_told") or [])
         # Keys carry the pause's time: a later pause of the same account is told again (audit of 115).
-        episode = accounts_config.read_paused().get(t, "")
+        episode = accounts_config.read_paused().get(t) or cap_episode(t)
         new = [e for e in stuck if f"{e.get('session')}@pause:{t}:{episode}" not in told]
         if new:
             state["stuck_told"] = (told + [f"{e.get('session')}@pause:{t}:{episode}" for e in new])[-50:]
@@ -737,15 +1018,27 @@ def drain_paused(state: dict, current: str, paused: set[str]) -> bool:
         if summary is None and fail_key not in told:
             state["stuck_told"] = (list(state.get("stuck_told") or []) + [fail_key])[-50:]
             save_state(state)
-            notify("Claude: pestañas de cuenta en pausa", f"El movimiento de las pestañas de {t} (en pausa) no terminó "
+            notify("Claude: pestañas de cuenta en pausa", f"El movimiento de las pestañas de {t} ({pause_word(t)}) no terminó "
                    "bien: revisa con claude-cursor-move y escribe continúa en las que se hayan quedado paradas.", "warn")
         elif new:
             notify("Claude: pestaña sin continuar",
-                   f"Sacada de {t} (en pausa) a {current} pero no ha seguido sola, escribe continúa en ella: "
+                   f"Sacada de {t} ({pause_word(t)}) a {current} pero no ha seguido sola, escribe continúa en ella: "
                    + "; ".join(str(e.get("name"))[:40] for e in new) + ".", "warn")
         if current_account() != current:
             return True
     return False
+
+
+def pause_word(tag: str) -> str:
+    """"en pausa", or "en su límite (5 h al 80 %)" for an account at a cap (L-322)."""
+    hits = capped_now().get(tag)
+    return f"en su límite ({accounts_config.cap_text(hits)})" if hits and tag not in accounts_config.read_paused() else "en pausa"
+
+
+def cap_episode(tag: str) -> str:
+    """The key of a cap episode (which windows, until when), for once-per-episode notices."""
+    hits = capped_now().get(tag) or []
+    return "cap:" + ",".join(f"{h['window']}@{h.get('until')}" for h in hits)
 
 
 def move_summary(out: str) -> list[dict] | None:
@@ -771,6 +1064,9 @@ def tick(dry_run: bool, assume_exhausted: bool) -> int:
     at = now()
     state = load_state()
     current = current_account()
+    # An account near a cap is read by the minute, so the cap holds (L-322).
+    with cap_locked():
+        watch_caps(state, at, dry_run)
     last = parse_time(state.get("last_switch_at"))
     last_try = parse_time(state.get("last_attempt_at")) or last
 
@@ -863,7 +1159,8 @@ def tick(dry_run: bool, assume_exhausted: bool) -> int:
 
         if current_account() != current:
             return 0  # switched by hand during the move: the next tick sees it as manual
-    quota = read_cache()
+    # A forced read of this tick (the cap watch) is newer than the cache file (audit of 153).
+    quota = {**read_cache(), **LAST_FRESH}
     # Keep the numbers of the default account fresh: one forced read every FRESH_EVERY at
     # most, only when they are getting old (audit of release 1: the cache only follows
     # page reads).
@@ -966,7 +1263,7 @@ def tick(dry_run: bool, assume_exhausted: bool) -> int:
         if not errors and not assume_exhausted and not paused_now and not (
                 confirmed() and is_fresh(quota.get(current), at) and spent_windows(quota.get(current), at)):
             return 0
-        reason = ("cuenta en pausa" if paused_now
+        reason = (pause_word(current).replace("en ", "cuenta en ", 1) if paused_now
                   else f"límite en {len(errors)} chat(s)" if errors
                   else "ventana " + "/".join("5 h" if k == "session" else "semanal" for k in counter) + " agotada"
                   if not assume_exhausted else "simulado (--assume-exhausted)")
@@ -985,7 +1282,7 @@ def tick(dry_run: bool, assume_exhausted: bool) -> int:
             state["no_target"] = True
             save_state(state)
         fresh_tags = [t for t in ACCOUNTS if t != current and t not in paused and is_fresh(quota.get(t), at)]
-        none_head = f"{current} está en pausa" if paused_now else f"{current} sin cuota ({reason})"
+        none_head = f"{current} está {pause_word(current)}" if paused_now else f"{current} sin cuota ({reason})"
         broken = [t for t in fresh_tags if has_room(quota.get(t), at) and (parse_time(failed.get(t)) or at) > at]
         if broken:
             kind = "failed"
@@ -1000,7 +1297,7 @@ def tick(dry_run: bool, assume_exhausted: bool) -> int:
             agains = [usable_again_at(quota.get(t), at) for t in fresh_tags]
             agains = [a for a in agains if a]
             first = min(agains) if agains else None
-            msg = ((f"{current} está en pausa pero ninguna otra cuenta sin pausa tiene margen, así que sigo en ella: "
+            msg = ((f"{current} está {pause_word(current)} pero ninguna otra cuenta sin pausa ni límite tiene margen, así que sigo en ella: "
                     if paused_now else f"{current} sin cuota ({reason}) y ninguna otra cuenta tiene margen: ")
                    + ", ".join(describe(t, quota, at) for t in ACCOUNTS if t == current or t not in paused)
                    + (f". La primera con margen, a las {first.astimezone():%H:%M}." if first else "."))
@@ -1106,7 +1403,7 @@ def tick(dry_run: bool, assume_exhausted: bool) -> int:
             state[k].pop(f"{target}:up", None)
     save_state(state)
     head = (f"Paso de {current} a {target}: {reason}" if upgrade
-            else f"Salgo de {current}, en pausa" if paused_now
+            else f"Salgo de {current}, {pause_word(current)}" if paused_now
             else f"{current} se quedó sin cuota ({reason})")
     summary = move_summary(moved)
     log(f"switched {plan}; {detail}; tabs: {' | '.join(moved.splitlines())[:8000]}")
@@ -1136,7 +1433,9 @@ def tick(dry_run: bool, assume_exhausted: bool) -> int:
                      "trabajo propio, cuando termine; las de estado desconocido, con claude-cursor-move.")
     if detail:
         body += f" Aviso: {detail[:150]}"
-    notify("Claude: cuenta cambiada sola", body, "ok" if not upgrade else "info")
+    # A switch that needs nothing from the owner is news, not a warning.
+    asks = summary is None or stuck
+    notify("Claude: cuenta cambiada sola", body, "warn" if asks else "info" if upgrade else "ok")
     return 0
 
 
@@ -1173,6 +1472,10 @@ def status() -> int:
         print(f" {mark} {describe(tag, quota, at)}  {flag}  score {'?' if sc is None else f'{sc:.1f}'}"
               f" (x{priority_weight(tag):.2f})")
     print(f"limit errors now on {current}: {len(fresh_limit_errors(current, at))}")
+    for tag, hits in sorted(capped_now(at).items()):
+        print(f"capped (like paused until the window resets): {tag} {accounts_config.cap_text(hits)}")
+    for tag, mine in sorted(CAPS.items()):
+        print(f"caps of {tag}: " + ", ".join(f"{w} {v} %" for w, v in sorted(mine.items())))
     paused = sorted(paused_tags())
     if paused:
         print(f"paused (never chosen, their Cursor tabs moved every tick): {', '.join(paused)}"
@@ -1309,8 +1612,20 @@ def main() -> int:
             try:
                 fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
+                cap_pass()  # a long tick is moving tabs: caps still hold (audit of 154)
                 return 0
-            return drain_paused_only()
+            # A capped default is left even with the switch disabled, and caps are watched
+            # by the same pace: the cap holds (L-322, audit of 153).
+            st = load_state()
+            with cap_locked():
+                watch_caps(st, now(), False)
+            if current_account() in capped_now():
+                code = tick(False, False)
+            else:
+                code = drain_paused_only()
+            with cap_locked():
+                enforce_caps(False)
+            return code
     if no_accounts:
         # Under launchd stdout is the log: one line an hour there, not one a minute.
         if args.dry_run or sys.stdout.isatty():
@@ -1324,8 +1639,14 @@ def main() -> int:
         except BlockingIOError:
             if args.dry_run or sys.stdin.isatty():
                 print("a tick is running right now (the LaunchAgent's); try again in a minute")
+            # A long tick (a tab move) must not leave the caps unwatched (audit of 154).
+            cap_pass(args.dry_run)
             return 0
-        return tick(args.dry_run, args.assume_exhausted)
+        code = tick(args.dry_run, args.assume_exhausted)
+        # Whatever the tick decided, nothing keeps running on a capped account (L-322).
+        with cap_locked():
+            enforce_caps(args.dry_run)
+        return code
 
 
 if __name__ == "__main__":

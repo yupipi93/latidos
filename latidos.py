@@ -996,11 +996,12 @@ def _load_boards():
 
 
 # ---------------------------------------------------------------------------------------
-# Pricing (USD per million tokens). Source: Anthropic pricing as of 2026-11.
+# Pricing (USD per million tokens). Source: Anthropic pricing as of 2026-12.
 # Columns: input, output, cache read, cache write 5 min, cache write 1 h.
 # ---------------------------------------------------------------------------------------
 
 PRICES = [
+    ("claude-opus-5-6", (4.0, 20.0, 0.20, 5.0, 8.0)),
     ("claude-opus-5-5", (4.0, 20.0, 0.20, 5.0, 8.0)),
     ("claude-opus-5", (5.0, 25.0, 0.50, 6.25, 10.0)),
     ("claude-opus-4-8", (5.0, 25.0, 0.50, 6.25, 10.0)),
@@ -1008,6 +1009,7 @@ PRICES = [
     ("claude-opus-4-6", (5.0, 25.0, 0.50, 6.25, 10.0)),
     ("claude-opus-4-5", (5.0, 25.0, 0.50, 6.25, 10.0)),
     ("claude-opus-4", (15.0, 75.0, 1.50, 18.75, 30.0)),
+    ("claude-sonnet-5-6", (2.0, 10.0, 0.10, 2.5, 4.0)),
     ("claude-sonnet-5-5", (2.0, 10.0, 0.10, 2.5, 4.0)),
     ("claude-sonnet-5", (2.0, 10.0, 0.20, 2.5, 4.0)),
     ("claude-sonnet-4", (3.0, 15.0, 0.30, 3.75, 6.0)),
@@ -1030,7 +1032,7 @@ PRICES = [
 HAIKU_55_LONG = (0.50, 2.50, 0.05, 0.625, 1.0)
 FAMILY_FALLBACK = [
     ("fable", "claude-fable-5-2"), ("mythos", "claude-mythos-5-2"),
-    ("opus", "claude-opus-5-5"), ("sonnet", "claude-sonnet-5-5"), ("haiku", "claude-haiku-5-5"),
+    ("opus", "claude-opus-5-6"), ("sonnet", "claude-sonnet-5-6"), ("haiku", "claude-haiku-5-5"),
 ]
 
 
@@ -1042,7 +1044,7 @@ def price_row(model):
     for word, target in FAMILY_FALLBACK:
         if word in model:
             return target, dict(PRICES)[target]
-    return "claude-opus-5-5", dict(PRICES)["claude-opus-5-5"]
+    return "claude-opus-5-6", dict(PRICES)["claude-opus-5-6"]
 
 
 def bedrock_profile(model):
@@ -1338,6 +1340,36 @@ def _migrate_org_keys(con):
                 (json.dumps(sorted(done | set(todo))),))
 
 
+# Models that got their own PRICES row after calls of theirs were already stored: until then
+# they were priced as an older model of the family (Opus 5.6 as Opus 5, L-327).
+REPRICED = ("claude-opus-5-6", "claude-sonnet-5-6")
+
+
+def _reprice(con):
+    """The cost of a call is stored when its line is read, so a new PRICES row does not
+    reach older calls. Once per model in REPRICED, its stored calls are priced again."""
+    row = con.execute("SELECT v FROM meta WHERE k = 'repriced'").fetchone()
+    try:
+        done = set(json.loads(row[0])) if row else set()
+    except (ValueError, TypeError):
+        done = set()
+    todo = [m for m in REPRICED if m not in done]
+    changed = 0
+    for model in todo:
+        rows = con.execute("SELECT msg_id, model, inp, out, cread, cw5, cw1h, fast, usd FROM calls "
+                           "WHERE model LIKE ?", ("%" + model + "%",)).fetchall()
+        fixed = [(usd, r[0]) for r in rows
+                 for usd in [call_cost(r[1], *(v or 0 for v in r[2:7]), fast=bool(r[7]))] if usd != r[8]]
+        con.executemany("UPDATE calls SET usd = ? WHERE msg_id = ?", fixed)
+        changed += len(fixed)
+    if changed:
+        con.execute("UPDATE meta SET v = CAST(v AS INTEGER) + 1 WHERE k = 'data_version'")
+    if todo:
+        con.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('repriced', ?)",
+                    (json.dumps(sorted(done | set(todo))),))
+    return changed
+
+
 def _migrate(con):
     added = []
     for table, col, typ in MIGRATIONS:
@@ -1549,6 +1581,7 @@ def connect(path):
                 return con
             try:
                 _migrate_org_keys(con)
+                _reprice(con)
                 con.commit()
             finally:
                 fcntl.flock(lock_fh, fcntl.LOCK_UN)
@@ -2193,6 +2226,11 @@ class AccountControl:
         return {"ok": True, "tag": tag, "started": True, "started_ms": int(self.started * 1000)}
 
     def activate(self, tag):
+        self._check_tag(tag)
+        for a in self.state().get("accounts") or []:
+            if isinstance(a, dict) and a.get("tag") == tag and a.get("capped"):
+                # L-322: a capped account stays out until its window resets or its cap rises.
+                raise ControlRefused("that account is at its cap", "capped")
         return self._start("activate", tag)
 
     def drain(self, tag):
@@ -2226,6 +2264,38 @@ class AccountControl:
                 # The pause is saved; only the immediate move failed to start (audit of 116).
                 res["drain"] = {"started": False, "error_code": "spawn_failed"}
         return res
+
+    CAP_STEP = 5
+
+    @classmethod
+    def _cap_value(cls, value):
+        """A cap from the page: an int 5..100 on a step of 5 (100: no cap)."""
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("bad cap")
+        try:
+            if not math.isfinite(value):
+                raise ValueError("bad cap")
+        except OverflowError:  # an int too large for a float (audit of 154)
+            raise ValueError("bad cap")
+        if value != int(value) or not cls.CAP_STEP <= value <= 100 or int(value) % cls.CAP_STEP:
+            raise ValueError("bad cap")
+        return int(value)
+
+    def cap(self, tag, five_hour, weekly):
+        """L-322: the most of the 5-hour and weekly windows an account may spend. The
+        command saves it; the auto switch enforces it on its next tick (within a minute)."""
+        self._check_tag(tag)
+        five_hour, weekly = self._cap_value(five_hour), self._cap_value(weekly)
+        with self.lock:
+            if not self._known(tag):
+                raise ValueError("unknown account")
+        code, data = self._json(["cap", tag, str(five_hour), str(weekly)], self.ORDER_TIMEOUT)
+        if code != 0 or not data.get("ok"):
+            raise ValueError("control refused the cap: %s" % data.get("error", code))
+        with self.lock:
+            self.at = 0.0
+        return {"ok": True, "tag": tag, "caps": data.get("caps") or {"five_hour": five_hour, "weekly": weekly},
+                "capped": data.get("capped") or None}
 
     def order(self, order):
         if not self.enabled:
@@ -3290,7 +3360,7 @@ def make_handler(app):
             path = urlparse(self.path).path
             if path not in ("/api/rename", "/api/assign", "/api/claude-control/activate",
                             "/api/claude-control/order", "/api/claude-control/pause",
-                            "/api/claude-control/drain", "/api/logins/renew"):
+                            "/api/claude-control/drain", "/api/claude-control/cap", "/api/logins/renew"):
                 return self._refuse()
             if not self._host_ok():
                 return self._send(421, "misdirected request\n", "text/plain; charset=utf-8")
@@ -3318,6 +3388,8 @@ def make_handler(app):
                     return self._send(200, app.control.pause(body.get("tag"), body.get("paused")))
                 if path == "/api/claude-control/order":
                     return self._send(200, app.control.order(body.get("order")))
+                if path == "/api/claude-control/cap":
+                    return self._send(200, app.control.cap(body.get("tag"), body.get("five_hour"), body.get("weekly")))
                 if path == "/api/logins/renew":
                     return self._send(202, app.logins.renew(body.get("tag")))
                 return self._send(200, {"ok": True, "project": assign_task(

@@ -7,6 +7,8 @@
   claude-account-control.py open-web [tag]       # claude.ai in the account's Chrome profile (default: active)
   claude-account-control.py pause <tag>          # never choose it again until resumed (L-280)
   claude-account-control.py resume <tag>         # make it eligible again
+  claude-account-control.py cap <tag> <5h> <wk>  # most of each window it may spend, 5..100 in steps
+                                                 # of 5 (100: no cap; L-322)
   claude-account-control.py drain <tag>          # move its Cursor tabs off it now, busy ones too
                                                  # (refused into a paused, spent or paying default,
                                                  # or when resumed or switched by hand meanwhile)
@@ -19,6 +21,12 @@ to the default account, busy or waiting ones too. At least one account stays unp
 (kind "drain"); on the default account it first switches to the best unpaused one, and
 then only when that account is paused. Terminal chats cannot be moved: `state` counts
 them per account. `activate` on a paused account resumes it (a click on it is a choice).
+
+`cap` writes claude-caps.json (accounts_config.read_caps): an account whose 5-hour or
+weekly window reaches its cap is treated as paused until that window resets, and every
+auto switch tick also stops what still runs on it (claude-auto-switch.py enforce_caps).
+`activate` refuses a capped account (`capped`); `state` gives each account its `caps` and,
+when it is at one, `capped` (the windows, their use and reset).
 
 `activate` does the steps of a shell switch command without a terminal (login
 check, Cursor's setting, shared pool, T3 Code, ~/.claude-active last), under the auto
@@ -117,6 +125,7 @@ def state() -> int:
     st = cas.load_state()
     skip = cas.upgrade_skip(st)
     paused = {t: v for t, v in cas.accounts_config.read_paused().items() if t in cas.ACCOUNTS}
+    capped = cas.capped_now(at)
     counts = live_counts_all(cas.ORDER)  # one ps call for every account (audit of 113)
     accounts = []
     for tag in cas.ORDER:
@@ -140,9 +149,11 @@ def state() -> int:
             "skipped_until": skip.get(tag) if (cas.parse_time(skip.get(tag)) or at) > at else None,
             "paused": tag in paused,
             "paused_at": paused.get(tag),
+            "caps": cas.accounts_config.caps_of(tag, cas.CAPS),
+            "capped": capped.get(tag) or None,
             **counts.get(tag, {"cursor_tabs": None, "other_sessions": None}),
         })
-    best = cas.ranked(quota, at, [a["tag"] for a in accounts if a["usable"] and not a["paused"]])
+    best = cas.ranked(quota, at, [a["tag"] for a in accounts if a["usable"] and not a["paused"] and not a["capped"]])
     return out({
         "active": current,
         "order": list(cas.ORDER),
@@ -230,6 +241,24 @@ def resume(tag: str) -> int:
     return out({"ok": True, "tag": tag, "paused": sorted(t for t in paused if t in cas.ACCOUNTS)})
 
 
+def cap(tag: str, five_hour: str, weekly: str) -> int:
+    """Save both caps of one account (L-322). 100 lifts a cap."""
+    if tag not in cas.ACCOUNTS:
+        return out({"ok": False, "error": "unknown_account", "tag": tag}, 2)
+    values = {"five_hour": cas.accounts_config.valid_cap(five_hour), "weekly": cas.accounts_config.valid_cap(weekly)}
+    if None in values.values():
+        return out({"ok": False, "error": "bad_cap", "tag": tag}, 2)
+
+    def mutate(caps: dict) -> None:
+        caps[tag] = dict(values)
+    cas.accounts_config.update_caps(mutate)
+    cas.CAPS = cas.accounts_config.read_caps()
+    cas.log(f"{tag} caps set from the control: 5 h {values['five_hour']} %, week {values['weekly']} %")
+    hits = cas.capped_now().get(tag)
+    return out({"ok": True, "tag": tag, "caps": values, "capped": hits or None,
+                "active": cas.current_account() == tag})
+
+
 def drain(tag: str) -> int:
     if tag not in cas.ACCOUNTS:
         return out({"ok": False, "error": "unknown_account", "tag": tag}, 2)
@@ -306,7 +335,8 @@ def _drain(tag: str, started: str) -> int:
                 until = max(named) if named else (cas.usable_again_at(quota.get(current), at) or at + cas.SPENT_FALLBACK)
                 st["spent"] = {**(st.get("spent") or {}), current: until.isoformat()}
             st.update(last_switch_at=at.isoformat(), last_attempt_at=at.isoformat(), last_from=current,
-                      last_to=target, last_reason="cuenta en pausa", last_kind="down", seen=target,
+                      last_to=target, last_reason=cas.pause_word(current).replace("en ", "cuenta en ", 1),
+                      last_kind="down", seen=target,
                       seen_at=cas.now().isoformat())
             for k in ("manual_at", "manual_left_spent", "manual_from", "no_target"):
                 st.pop(k, None)
@@ -340,6 +370,11 @@ def _drain(tag: str, started: str) -> int:
 def activate(tag: str) -> int:
     if tag not in cas.ACCOUNTS:
         return out({"ok": False, "error": "unknown_account", "tag": tag}, 2)
+    hits = cas.capped_now().get(tag)
+    if hits:
+        # A cap is never lifted by a click on the account: raise the cap first (L-322). The
+        # status file is left alone: another run may own it (the page refuses this earlier).
+        return out({"ok": False, "error": "capped", "tag": tag, "capped": hits}, 1)
     # The pause the click meant to lift: one made while this run goes on is kept (audit of 113).
     clicked_pause = cas.accounts_config.read_paused().get(tag)
     cas.STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -480,6 +515,8 @@ def main(argv: list[str]) -> int:
         return activate(argv[1])
     if len(argv) == 2 and argv[0] == "order":
         return order(argv[1])
+    if len(argv) == 4 and argv[0] == "cap":
+        return cap(argv[1], argv[2], argv[3])
     if len(argv) == 2 and argv[0] in ("pause", "resume", "drain"):
         return {"pause": pause, "resume": resume, "drain": drain}[argv[0]](argv[1])
     if 1 <= len(argv) <= 2 and argv[0] == "open-web":

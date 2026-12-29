@@ -573,3 +573,34 @@ test("day starts stay day starts where clocks jump at midnight (audit of 137)", 
     for (let i = 0; i < 3; i++) { a = F.stepPast(a.from, a.to, -1, now + 86400000 * 5); assert.ok(F.isMidnight(a.from) && F.isMidnight(a.to)); }
   } finally { if (old === undefined) delete process.env.TZ; else process.env.TZ = old; }
 });
+
+test("caps snap to 5 % between 5 and 100 (L-322)", () => {
+  assert.equal(F.capSnap(82), 80);
+  assert.equal(F.capSnap(83), 85);
+  assert.equal(F.capSnap(0), 5);
+  assert.equal(F.capSnap(140), 100);
+  assert.equal(F.capSnap(NaN), 100);
+  assert.equal(F.capFromX(150, 100, 200), 25);
+  assert.equal(F.capFromX(90, 100, 200), 5);
+  assert.equal(F.capFromX(400, 100, 200), 100);
+  assert.equal(F.capFromX(150, 100, 0), 100);
+});
+
+test("cap keys move by one step, a page by four, Home and End to the ends (L-322)", () => {
+  assert.equal(F.capKey("ArrowLeft", 80), 75);
+  assert.equal(F.capKey("ArrowRight", 100), 100);
+  assert.equal(F.capKey("ArrowDown", 5), 5);
+  assert.equal(F.capKey("PageDown", 80), 60);
+  assert.equal(F.capKey("Home", 80), 5);
+  assert.equal(F.capKey("End", 40), 100);
+  assert.equal(F.capKey("a", 80), null);
+});
+
+test("a cap drag is relative to the grab, with no jump (audit of a page relaying the caps)", () => {
+  assert.equal(F.capDrag(100, -1, 300), 100, "a 1 px jitter at the right end changes nothing");
+  assert.equal(F.capDrag(80, 0, 300), 80);
+  assert.equal(F.capDrag(80, -30, 300), 70);
+  assert.equal(F.capDrag(80, 900, 300), 100);
+  assert.equal(F.capDrag(10, -300, 300), 5);
+  assert.equal(F.capDrag(80, 10, 0), 80);
+});
